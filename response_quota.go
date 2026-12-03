@@ -503,7 +503,7 @@ func (r *QuotaRefresher) acceptQuotaObservationAt(o quotaObservation, now time.T
 			return
 		}
 		healthy := o.Verified && healthyQuota(o.Quota, now)
-		needsRecovery := a.TemporaryExhausted || a.Quota.LongWindow == nil || o.Source == "probe"
+		needsRecovery := a.TemporaryExhausted || a.PendingCooldownRecovery || a.Quota.LongWindow == nil || o.Source == "probe"
 		if healthy && needsRecovery {
 			// 先持久化后解除本地临时阻断，崩溃不会丢失尚未提交给管理器的恢复。
 			persistErr = r.queueQuotaRecovery(o)
@@ -511,6 +511,7 @@ func (r *QuotaRefresher) acceptQuotaObservationAt(o quotaObservation, now time.T
 				return
 			}
 			queued = true
+			a.PendingCooldownRecovery = false
 		}
 		a.AuthID, a.AuthIndex, a.Provider = o.Binding.AuthID, o.Binding.AuthIndex, "codex"
 		a.Priority = r.state.cpaAdmission.Priority

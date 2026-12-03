@@ -74,6 +74,7 @@ func (s *PluginState) applyLegacyEffectJournal(j LegacyEffectJournal) {
 					account.LastSuccessAt, account.LastRefreshAt = current.LastSuccessAt, current.LastRefreshAt
 					account.LastError, account.Refresh = current.LastError, current.Refresh
 					account.TemporaryExhausted, account.TemporaryResetAt = current.TemporaryExhausted, current.TemporaryResetAt
+					account.PendingCooldownRecovery = current.PendingCooldownRecovery
 				}
 				if current.QuotaFailureAt.After(account.QuotaFailureAt) {
 					account.TemporaryExhausted, account.TemporaryResetAt = current.TemporaryExhausted, current.TemporaryResetAt

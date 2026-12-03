@@ -1753,6 +1753,10 @@ func (r *QuotaRefresher) runTypedHeld(ctx context.Context, intent Intent, held *
 }
 
 func (r *QuotaRefresher) typedFetchQuota(ctx context.Context, held *HeldLease, credentials CodexCredentials) (ParsedQuota, error) {
+	return r.typedFetchQuotaWithGate(ctx, held, credentials, true)
+}
+
+func (r *QuotaRefresher) typedFetchQuotaWithGate(ctx context.Context, held *HeldLease, credentials CodexCredentials, probe bool) (ParsedQuota, error) {
 	if credentials.ChatGPTAccountID == "" {
 		return ParsedQuota{}, ErrAccountIdentityUnresolved
 	}
@@ -1761,7 +1765,7 @@ func (r *QuotaRefresher) typedFetchQuota(ctx context.Context, held *HeldLease, c
 		var err error
 		resp, err = r.doBackgroundHTTPRequest(pluginapi.HTTPRequest{Method: http.MethodGet, URL: r.state.Config().QuotaEndpoint, Headers: http.Header{
 			"Authorization": []string{"Bearer " + credentials.AccessToken}, "Chatgpt-Account-Id": []string{credentials.ChatGPTAccountID}, "Content-Type": []string{"application/json"}, "User-Agent": []string{quotaUserAgent},
-		}}, true)
+		}}, probe)
 		return err
 	})
 	if err != nil {

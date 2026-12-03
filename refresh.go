@@ -33,6 +33,7 @@ var (
 	secretFieldPattern                = regexp.MustCompile(`(?i)((?:"?(?:access[_-]?token|id[_-]?token|refresh[_-]?token|authorization|cookie|api[_-]?key|session[_-]?token)"?)\s*[:=]\s*)("[^"]*"|[^\s,}\]]+)`)
 	bearerPattern                     = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]+`)
 	errCPAAdmissionChanged            = errors.New("CPA admission changed during refresh")
+	errLegacyRefreshNoOp              = errors.New("legacy refresh produced no state change")
 	ErrProvisionalFingerprintMismatch = errors.New("provisional credential fingerprint changed")
 	ErrCredentialResolutionScope      = errors.New("credential resolution requires an active roster instance")
 	ErrAccountIdentityUnresolved      = errors.New("account identity unresolved")
@@ -207,6 +208,13 @@ type HostClient interface {
 
 type ABIHostClient struct{}
 
+type refreshFlight struct {
+	done     chan struct{}
+	full     bool
+	readOnly bool
+	err      error
+}
+
 type QuotaRefresher struct {
 	host              HostClient
 	state             *PluginState
@@ -224,6 +232,9 @@ type QuotaRefresher struct {
 	running                bool
 	startRequested         bool
 	refreshing             bool
+	refreshFlight          *refreshFlight
+	pendingFull            bool
+	pendingOneAuthIDs      []string
 	stopping               bool
 	stop                   chan struct{}
 	done                   chan struct{}
@@ -746,6 +757,35 @@ func (r *QuotaRefresher) publishCredentialBindingMirror(state PersistentState) e
 	return nil
 }
 
+func credentialFingerprintMatchesChain(binding RuntimeBinding, chain TransitionChain, observed CredentialFingerprint, now time.Time) bool {
+	if !binding.Fingerprint.ValidHashes() {
+		return true
+	}
+	if !observed.ValidHashes() {
+		return false
+	}
+	if observed == binding.Fingerprint {
+		return true
+	}
+	if chain.Cursor.ValidHashes() {
+		obs := ClassifyObservedCredentialAt(chain, observed, now)
+		return obs.Kind == CredentialSame || obs.Kind == CredentialOwnedRotation
+	}
+	return false
+}
+
+func (r *QuotaRefresher) credentialFingerprintMatchesBinding(binding RuntimeBinding, observed CredentialFingerprint) bool {
+	var chain TransitionChain
+	if r != nil && r.credentials != nil && binding.Instance != 0 {
+		chain = r.credentials.chain(binding.Instance)
+	}
+	now := time.Now()
+	if r != nil && r.now != nil {
+		now = r.now()
+	}
+	return credentialFingerprintMatchesChain(binding, chain, observed, now)
+}
+
 func (r *QuotaRefresher) reloadCredentialMirrors() error {
 	if r == nil || r.runtimeStore == nil || r.credentials == nil || r.bindings == nil {
 		return ErrCredentialResolutionScope
@@ -839,18 +879,115 @@ func NewQuotaRefresher(host HostClient, state *PluginState, now func() time.Time
 				}
 				return nil
 			}
+			readOnlySnapshot := false
+			if p, ok := intent.Payload.(LegacyRefreshPayload); ok {
+				readOnlySnapshot = p.ReadOnlySnapshot
+			}
+			// 在调用 bindings.ApplyIfCurrent（持 bindings.mu 读锁）之前读取凭据链，避免与 credentials.mu 形成 AB-BA 死锁。
+			var credChain TransitionChain
+			if r.credentials != nil && intent.Instance != 0 {
+				credChain = r.credentials.chain(intent.Instance)
+			}
 			var applyErr error
+			var recoveryQueueErr error
+			var clearedTemp bool
+			var queuedRecovery bool
 			apply := func() {
-				for _, account := range result.Journal.Accounts {
+				applyErr = nil
+				recoveryQueueErr = nil
+				clearedTemp = false
+				queuedRecovery = false
+				journal := *result.Journal
+				journal.Accounts = append([]AccountState(nil), result.Journal.Accounts...)
+				now := r.now()
+				var b RuntimeBinding
+				var bound bool
+				if r.bindings != nil {
+					// ApplyIfCurrent 已持有 bindings.mu.RLock，此处直接读取避免递归读锁死锁。
+					b, bound = r.bindings.bindings[intent.AuthID]
+				}
+				for i := range journal.Accounts {
+					account := journal.Accounts[i]
 					if account.AuthID != intent.AuthID || account.LastSuccessAt.IsZero() || account.LastError != "" {
 						continue
 					}
-					if err := r.reconcileObservedProbeWindows(intent.Instance, account.Quota); err != nil {
-						applyErr = err
-						return
+					var current AccountState
+					var ok bool
+					if key := accountStateKey(account); key != "" {
+						r.state.mu.RLock()
+						current, ok = r.state.accounts[key]
+						r.state.mu.RUnlock()
+					}
+					staleOrConcurrentFailure := ok && (current.QuotaReadStartedAt.After(account.QuotaReadStartedAt) ||
+						current.LastSuccessAt.After(account.LastSuccessAt) ||
+						(!current.QuotaFailureAt.IsZero() && !account.QuotaReadStartedAt.After(current.QuotaFailureAt)))
+					if !staleOrConcurrentFailure {
+						healthy := !account.QuotaReadStartedAt.IsZero() && !account.QuotaObservedAt.IsZero() && healthyQuota(account.Quota, now)
+						wasTempExhausted := ok && current.TemporaryExhausted
+						needsCooldownRecovery := ok && current.PendingCooldownRecovery
+						if needsCooldownRecovery {
+							journal.Accounts[i].PendingCooldownRecovery = true
+						}
+						tempExpired := ok && !current.TemporaryResetAt.IsZero() && !current.TemporaryResetAt.After(now)
+						shifted := ok && quotaWindowShifted(current, account.Quota)
+						fingerprintMatched := !bound || credentialFingerprintMatchesChain(b, credChain, account.CredentialFingerprint, now)
+						clearTemp := fingerprintMatched && healthy && wasTempExhausted && (shifted || tempExpired)
+						if readOnlySnapshot {
+							if clearTemp {
+								// 只读刷新允许解除内存阻断，同时留下待恢复标记由后续后台普通刷新补入恢复队列。
+								journal.Accounts[i].PendingCooldownRecovery = true
+							}
+						} else if fingerprintMatched {
+							o := quotaObservation{
+								Binding:    b,
+								Quota:      account.Quota,
+								StartedAt:  account.QuotaReadStartedAt,
+								ObservedAt: account.QuotaObservedAt,
+								Verified:   true,
+								Source:     "probe",
+							}
+							if (clearTemp || (healthy && needsCooldownRecovery)) && bound && r.runtimeStore != nil {
+								// 先持久化恢复队列再清本地临时阻断；若入队失败则保留本次额度观测并维持 TemporaryExhausted / PendingCooldownRecovery。
+								if err := r.queueQuotaRecovery(o); err != nil {
+									recoveryQueueErr = err
+									if clearTemp {
+										clearTemp = false
+									}
+									if needsCooldownRecovery {
+										journal.Accounts[i].PendingCooldownRecovery = true
+									}
+								} else {
+									queuedRecovery = true
+									journal.Accounts[i].PendingCooldownRecovery = false
+								}
+							} else if !clearTemp && healthy && !wasTempExhausted && !needsCooldownRecovery && bound && r.runtimeStore != nil && (intent.Source == SourceManualRefresh || !ok || current.Quota.LongWindow == nil) {
+								if _, cfgErr := r.recoveryConfiguration(); cfgErr == nil {
+									if err := r.queueQuotaRecovery(o); err != nil {
+										recoveryQueueErr = err
+									} else {
+										queuedRecovery = true
+									}
+								}
+							}
+						}
+						if clearTemp {
+							journal.Accounts[i].TemporaryExhausted = false
+							journal.Accounts[i].TemporaryResetAt = time.Time{}
+							// 同步已观测的旧失败时间戳，防止 applyLegacyEffectJournal 将 overlay 克隆前后的旧失败误恢复。
+							journal.Accounts[i].QuotaFailureAt = current.QuotaFailureAt
+							journal.Accounts[i].FailureFiveResetAt = current.FailureFiveResetAt
+							journal.Accounts[i].FailureLongResetAt = current.FailureLongResetAt
+							clearedTemp = true
+						}
+					}
+					if !readOnlySnapshot {
+						if err := r.reconcileObservedProbeWindows(intent.Instance, account.Quota); err != nil {
+							applyErr = err
+							return
+						}
 					}
 				}
-				r.state.applyLegacyEffectJournal(*result.Journal)
+				r.state.applyLegacyEffectJournal(journal)
 			}
 			if r.bindings != nil && !r.bindings.ApplyIfCurrent(intent.AuthID, WritebackVersion{Token: result.Token, Login: result.Login, Fingerprint: result.Fingerprint}, apply) {
 				return ErrStaleExecutionToken
@@ -860,6 +997,21 @@ func NewQuotaRefresher(host HostClient, state *PluginState, now func() time.Time
 			}
 			if applyErr != nil {
 				return applyErr
+			}
+			if recoveryQueueErr != nil {
+				r.state.RecordLog("warn", "quota.recovery_pending", "额度恢复入队失败，已保留本次额度观测", map[string]any{"auth_id": intent.AuthID, "reason_code": recoveryQueueErr.Error()}, r.now())
+			}
+			if clearedTemp {
+				publishSchedulerState(r.state, highestTierSet(r.runtimeRoster()), r.now())
+			}
+			if queuedRecovery {
+				if _, cfgErr := r.recoveryConfiguration(); cfgErr != nil {
+					r.state.RecordLog("warn", "quota.recovery_pending", "CPAMP 恢复配置不可用，待办已保留", map[string]any{"reason_code": cfgErr.Error()}, r.now())
+				}
+				r.wakeRefreshLoop()
+			}
+			if readOnlySnapshot {
+				return nil
 			}
 			authRecovered := false
 			for _, account := range result.Journal.Accounts {
@@ -936,6 +1088,16 @@ func (r *QuotaRefresher) RefreshOnce() error {
 }
 
 func (r *QuotaRefresher) refreshOnce(version uint64) error {
+	return r.refreshOnceWithOptions(context.Background(), version, SourceSchedulerInitial, false)
+}
+
+func (r *QuotaRefresher) refreshOnceWithOptions(ctx context.Context, version uint64, source string, readOnlySnapshot bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	admission, currentVersion := r.state.CPAAdmissionVersioned()
 	if !admission.Observed || currentVersion != version {
 		return nil
@@ -955,9 +1117,10 @@ func (r *QuotaRefresher) refreshOnce(version uint64) error {
 	if len(eligible) == 0 {
 		return nil
 	}
-
-	r.refreshAuths(eligible, version, SourceSchedulerInitial)
-	return nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return r.refreshAuthsWithOptions(ctx, eligible, version, source, readOnlySnapshot)
 }
 
 func (r *QuotaRefresher) RefreshDueOnce() error {
@@ -1125,6 +1288,13 @@ func hasUnknownCandidate(candidateIDs, knownAuthIDs map[string]struct{}) bool {
 }
 
 func (r *QuotaRefresher) refreshAuths(eligible []pluginapi.HostAuthFileEntry, version uint64, source string) {
+	_ = r.refreshAuthsWithOptions(context.Background(), eligible, version, source, false)
+}
+
+func (r *QuotaRefresher) refreshAuthsWithOptions(ctx context.Context, eligible []pluginapi.HostAuthFileEntry, version uint64, source string, readOnlySnapshot bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	concurrency := r.state.Config().MaxRefreshConcurrency
 	if concurrency <= 0 {
 		concurrency = 1
@@ -1140,15 +1310,24 @@ func (r *QuotaRefresher) refreshAuths(eligible []pluginapi.HostAuthFileEntry, ve
 		go func() {
 			defer wg.Done()
 			for auth := range jobs {
-				r.refreshAuthVersionedSource(auth, version, source)
+				if ctx.Err() != nil {
+					return
+				}
+				r.refreshAuthVersionedSourceWithOptions(ctx, auth, version, source, readOnlySnapshot)
 			}
 		}()
 	}
+dispatchLoop:
 	for _, auth := range eligible {
-		jobs <- auth
+		select {
+		case jobs <- auth:
+		case <-ctx.Done():
+			break dispatchLoop
+		}
 	}
 	close(jobs)
 	wg.Wait()
+	return ctx.Err()
 }
 
 func (r *QuotaRefresher) RefreshOneAuthID(authID string) error {
@@ -1200,21 +1379,42 @@ func (r *QuotaRefresher) RefreshOneSoon(authID string) {
 	if !r.normalBackgroundAllowed() {
 		return
 	}
-	_, version, _ := r.state.AdmittedCPAPriorityVersioned(strings.TrimSpace(authID))
+	trimmedID := strings.TrimSpace(authID)
+	_, version, _ := r.state.AdmittedCPAPriorityVersioned(trimmedID)
 	r.mu.Lock()
-	if r.refreshing || r.stopping {
+	if r.stopping {
 		r.mu.Unlock()
 		return
 	}
+	if r.refreshing {
+		if r.refreshFlight != nil && r.refreshFlight.readOnly && !r.pendingFull && trimmedID != "" {
+			alreadyQueued := false
+			for _, queuedID := range r.pendingOneAuthIDs {
+				if queuedID == trimmedID {
+					alreadyQueued = true
+					break
+				}
+			}
+			if !alreadyQueued {
+				r.pendingOneAuthIDs = append(r.pendingOneAuthIDs, trimmedID)
+			}
+		}
+		r.mu.Unlock()
+		return
+	}
+	flight := &refreshFlight{done: make(chan struct{}), full: false, readOnly: false}
 	r.refreshing = true
+	r.refreshFlight = flight
 	r.wg.Add(1)
 	previousDue := r.state.NextRefreshDueAt(r.now())
 	r.mu.Unlock()
 
 	go func() {
-		defer r.finishRefresh(previousDue)
-		if err := r.refreshOneAuthIDVersioned(strings.TrimSpace(authID), version); err != nil {
-			if errors.Is(err, errCPAAdmissionChanged) || !r.state.BeginCPAAdmissionCall(strings.TrimSpace(authID), version) {
+		var refreshErr error
+		defer func() { r.finishRefresh(flight, previousDue, refreshErr) }()
+		if err := r.refreshOneAuthIDVersioned(trimmedID, version); err != nil {
+			refreshErr = err
+			if errors.Is(err, errCPAAdmissionChanged) || !r.state.BeginCPAAdmissionCall(trimmedID, version) {
 				return
 			}
 			r.host.Log("error", "quota refresh failed", map[string]any{"auth_id": authID, "error": redactSecrets(err.Error())})
@@ -1593,24 +1793,92 @@ func (r *QuotaRefresher) RefreshSoon() {
 		return
 	}
 	r.mu.Lock()
-	if r.refreshing || r.stopping {
+	if r.stopping {
 		r.mu.Unlock()
 		return
 	}
+	if r.refreshing {
+		if r.refreshFlight != nil && r.refreshFlight.readOnly {
+			r.pendingFull = true
+		}
+		r.mu.Unlock()
+		return
+	}
+	flight := &refreshFlight{done: make(chan struct{}), full: true, readOnly: false}
 	r.refreshing = true
+	r.refreshFlight = flight
 	r.wg.Add(1)
 	previousDue := r.state.NextRefreshDueAt(r.now())
 	r.mu.Unlock()
 
 	go func() {
-		defer r.finishRefresh(previousDue)
+		var refreshErr error
+		defer func() { r.finishRefresh(flight, previousDue, refreshErr) }()
 		_, version := r.state.CPAAdmissionVersioned()
 		if err := r.refreshOnce(version); err != nil {
+			refreshErr = err
 			if r.state.CPAAdmissionVersionCurrent(version) {
 				r.host.Log("error", "quota refresh failed", map[string]any{"error": redactSecrets(err.Error())})
 			}
 		}
 	}()
+}
+
+// RefreshManual 供只读状态快照触发全量额度刷新，保持 RefreshController 休眠状态不变且不写入持久化副作用。
+func (r *QuotaRefresher) RefreshManual(ctx context.Context) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !r.normalBackgroundAllowed() {
+			return ErrCapabilityB
+		}
+		r.mu.Lock()
+		if r.stopping {
+			r.mu.Unlock()
+			return ErrCapabilityB
+		}
+		if r.refreshing {
+			flight := r.refreshFlight
+			r.mu.Unlock()
+			if flight != nil {
+				select {
+				case <-flight.done:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				if flight.full {
+					return flight.err
+				}
+			}
+			continue
+		}
+		flight := &refreshFlight{done: make(chan struct{}), full: true, readOnly: true}
+		r.refreshing = true
+		r.refreshFlight = flight
+		r.wg.Add(1)
+		previousDue := r.state.NextRefreshDueAt(r.now())
+		r.mu.Unlock()
+
+		go func() {
+			var refreshErr error
+			defer func() { r.finishRefresh(flight, previousDue, refreshErr) }()
+			_, version := r.state.CPAAdmissionVersioned()
+			if err := r.refreshOnceWithOptions(ctx, version, SourceManualRefresh, true); err != nil {
+				refreshErr = err
+				if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && r.state.CPAAdmissionVersionCurrent(version) {
+					r.host.Log("error", "quota refresh failed", map[string]any{"error": redactSecrets(err.Error())})
+				}
+			}
+		}()
+
+		select {
+		case <-flight.done:
+			return flight.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 func (r *QuotaRefresher) RefreshDueSoon() {
@@ -1676,14 +1944,18 @@ func (r *QuotaRefresher) refreshDueSoon(version uint64, refresh func() error) {
 		r.mu.Unlock()
 		return
 	}
+	flight := &refreshFlight{done: make(chan struct{}), full: false}
 	r.refreshing = true
+	r.refreshFlight = flight
 	r.wg.Add(1)
 	previousDue := r.state.NextRefreshDueAt(r.now())
 	r.mu.Unlock()
 
 	go func() {
-		defer r.finishRefresh(previousDue)
+		var refreshErr error
+		defer func() { r.finishRefresh(flight, previousDue, refreshErr) }()
 		if err := refresh(); err != nil {
+			refreshErr = err
 			if r.state.CPAAdmissionVersionCurrent(version) {
 				r.host.Log("error", "quota due refresh failed", map[string]any{"error": redactSecrets(err.Error())})
 			}
@@ -1691,28 +1963,115 @@ func (r *QuotaRefresher) refreshDueSoon(version uint64, refresh func() error) {
 	}()
 }
 
-func (r *QuotaRefresher) finishRefresh(previousDue time.Time) {
+func (r *QuotaRefresher) finishRefresh(flight *refreshFlight, previousDue time.Time, err error) {
 	r.mu.Lock()
-	pending := r.pendingDue
-	pendingVersion := r.pendingDueVersion
-	if r.stopping || pending == nil {
+	if r.stopping {
+		r.pendingFull = false
+		r.pendingOneAuthIDs = nil
 		r.pendingDue = nil
 		r.pendingDueVersion = 0
+		r.refreshFlight = nil
 		r.refreshing = false
 		r.mu.Unlock()
+		if flight != nil {
+			flight.err = err
+			close(flight.done)
+		}
 		r.wg.Done()
 		r.wakeRefreshLoopIfDueAdvanced(previousDue)
 		return
 	}
+	if r.pendingFull {
+		r.pendingFull = false
+		r.pendingOneAuthIDs = nil
+		nextFlight := &refreshFlight{done: make(chan struct{}), full: true, readOnly: false}
+		r.refreshFlight = nextFlight
+		r.mu.Unlock()
+		if flight != nil {
+			flight.err = err
+			close(flight.done)
+		}
+		r.wakeRefreshLoopIfDueAdvanced(previousDue)
+		go func() {
+			var nextErr error
+			defer func() { r.finishRefresh(nextFlight, previousDue, nextErr) }()
+			_, version := r.state.CPAAdmissionVersioned()
+			if perr := r.refreshOnce(version); perr != nil {
+				nextErr = perr
+				if r.state.CPAAdmissionVersionCurrent(version) {
+					r.host.Log("error", "quota refresh failed", map[string]any{"error": redactSecrets(perr.Error())})
+				}
+			}
+		}()
+		return
+	}
+	if len(r.pendingOneAuthIDs) > 0 {
+		nextAuthID := r.pendingOneAuthIDs[0]
+		r.pendingOneAuthIDs = r.pendingOneAuthIDs[1:]
+		if len(r.pendingOneAuthIDs) == 0 {
+			r.pendingOneAuthIDs = nil
+		}
+		nextFlight := &refreshFlight{done: make(chan struct{}), full: false, readOnly: false}
+		r.refreshFlight = nextFlight
+		r.mu.Unlock()
+		if flight != nil {
+			flight.err = err
+			close(flight.done)
+		}
+		r.wakeRefreshLoopIfDueAdvanced(previousDue)
+		go func() {
+			var nextErr error
+			defer func() { r.finishRefresh(nextFlight, previousDue, nextErr) }()
+			_, version, admitted := r.state.AdmittedCPAPriorityVersioned(nextAuthID)
+			if !admitted {
+				return
+			}
+			if perr := r.refreshOneAuthIDVersioned(nextAuthID, version); perr != nil {
+				nextErr = perr
+				if errors.Is(perr, errCPAAdmissionChanged) || !r.state.BeginCPAAdmissionCall(nextAuthID, version) {
+					return
+				}
+				r.host.Log("error", "quota refresh failed", map[string]any{"auth_id": nextAuthID, "error": redactSecrets(perr.Error())})
+				if r.state != nil {
+					r.recordAdmissionLog(nextAuthID, version, "warn", "quota.refresh_one_failed", "账号额度刷新失败", map[string]any{"auth_id": nextAuthID, "error": redactSecrets(perr.Error())})
+				}
+			}
+		}()
+		return
+	}
+	pending := r.pendingDue
+	pendingVersion := r.pendingDueVersion
+	if pending == nil {
+		r.pendingDue = nil
+		r.pendingDueVersion = 0
+		r.refreshFlight = nil
+		r.refreshing = false
+		r.mu.Unlock()
+		if flight != nil {
+			flight.err = err
+			close(flight.done)
+		}
+		r.wg.Done()
+		r.wakeRefreshLoopIfDueAdvanced(previousDue)
+		return
+	}
+	nextFlight := &refreshFlight{done: make(chan struct{}), full: false, readOnly: false}
 	r.pendingDue = nil
 	r.pendingDueVersion = 0
+	r.refreshFlight = nextFlight
 	r.mu.Unlock()
+	if flight != nil {
+		flight.err = err
+		close(flight.done)
+	}
 	r.wakeRefreshLoopIfDueAdvanced(previousDue)
 	go func() {
-		defer r.finishRefresh(previousDue)
-		if err := pending(); err != nil {
+		var pendingErr error
+		defer func() { r.finishRefresh(nextFlight, previousDue, pendingErr) }()
+		if perr := pending(); perr != nil {
+			pendingErr = perr
 			if r.state.CPAAdmissionVersionCurrent(pendingVersion) {
-				r.host.Log("error", "quota due refresh failed", map[string]any{"error": redactSecrets(err.Error())})
+				r.host.Log("error", "quota due refresh failed", map[string]any{"error": redactSecrets(perr.Error())})
 			}
 		}
 	}()
@@ -1729,7 +2088,14 @@ func (r *QuotaRefresher) refreshAuthVersioned(auth pluginapi.HostAuthFileEntry, 
 	r.refreshAuthVersionedSource(auth, version, SourceManualRefresh)
 }
 func (r *QuotaRefresher) refreshAuthVersionedSource(auth pluginapi.HostAuthFileEntry, version uint64, source string) {
-	if r.coordinator == nil {
+	r.refreshAuthVersionedSourceWithOptions(context.Background(), auth, version, source, false)
+}
+
+func (r *QuotaRefresher) refreshAuthVersionedSourceWithOptions(ctx context.Context, auth pluginapi.HostAuthFileEntry, version uint64, source string, readOnlySnapshot bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if r.coordinator == nil || ctx.Err() != nil {
 		return
 	}
 	r.fenceMu.Lock()
@@ -1748,62 +2114,84 @@ func (r *QuotaRefresher) refreshAuthVersionedSource(auth pluginapi.HostAuthFileE
 		}
 		instance, admission, generation, login, fingerprint = binding.Instance, binding.Admission, TierGeneration(binding.Generation), binding.Login, binding.Fingerprint
 	}
+	var cancelCtx context.Context
+	if ctx.Done() != nil {
+		cancelCtx = ctx
+	}
 	intent := Intent{
 		AuthID: auth.ID, Instance: instance, Generation: generation, Class: OperationLegacyRefresh,
 		Source: source, Token: ExecutionToken{Instance: instance, Admission: admission, Tier: generation, Fence: fence}, Login: login, Fingerprint: fingerprint,
-		Payload: LegacyRefreshPayload{Auth: auth, AdmissionVersion: version},
+		Payload: LegacyRefreshPayload{Auth: auth, AdmissionVersion: version, ReadOnlySnapshot: readOnlySnapshot, CancelCtx: cancelCtx},
 	}
-	_ = r.coordinator.Submit(intent).Await(context.Background())
+	_ = r.coordinator.Submit(intent).Await(ctx)
 }
 
-func (r *QuotaRefresher) refreshAuthVersionedHeld(auth pluginapi.HostAuthFileEntry, version uint64) {
+func (r *QuotaRefresher) refreshAuthVersionedHeld(auth pluginapi.HostAuthFileEntry, version uint64, readOnly bool) error {
 	priority, currentVersion, admitted := r.state.AdmittedCPAPriorityVersioned(auth.ID)
 	if !admitted || currentVersion != version {
-		return
+		return errLegacyRefreshNoOp
 	}
 	account := accountStateFromAuth(auth, r.now())
 	account.Priority = priority
 
 	authResp, err := r.getAuthWithAdmissionPermit(account.AuthID, version, auth.AuthIndex)
 	if err != nil {
+		if readOnly && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			return err
+		}
 		if errors.Is(err, errCPAAdmissionChanged) {
-			return
+			return errLegacyRefreshNoOp
 		}
 		r.upsertRefreshFailure(account, version, redactSecrets(fmt.Sprintf("get auth: %v", err)), RefreshFailureTransient)
-		return
+		return nil
 	}
 
 	credentials, err := ExtractCodexCredentials(authResp.JSON)
 	if err != nil {
 		r.upsertRefreshFailure(account, version, redactWithCredentials(fmt.Sprintf("extract credentials: %v", err), credentials), RefreshFailureLocal)
-		return
+		return nil
+	}
+	if r.bindings != nil && r.txnIntent != nil && r.txnIntent.Fingerprint.ValidHashes() {
+		b, ok := r.bindings.Lookup(account.AuthID)
+		observedFP := NewCredentialFingerprint(credentials.ChatGPTAccountID, credentials.RefreshToken, b.AuthIndex)
+		if !ok || b.Fingerprint != r.txnIntent.Fingerprint || !r.credentialFingerprintMatchesBinding(b, observedFP) {
+			return ErrStaleExecutionToken
+		}
 	}
 	if accessTokenExpired(credentials, r.now()) {
+		if readOnly {
+			// 只读快照刷新禁止触发 OAuth token 轮换、写回凭据或覆盖既有状态，返回无操作标记避免回放旧 overlay。
+			return errLegacyRefreshNoOp
+		}
 		credentials, err = r.refreshAndSaveCredentials(authResp, credentials, account.AuthID, version)
 		if err != nil {
 			if errors.Is(err, errCPAAdmissionChanged) {
-				return
+				return errLegacyRefreshNoOp
 			}
 			r.upsertRefreshFailure(account, version, redactWithCredentials(fmt.Sprintf("refresh access token: %v", err), credentials), refreshTokenFailureKind(err))
-			return
+			return nil
 		}
 	}
 	account = r.mergeExistingAccount(account)
 	account.ChatGPTAccountID = credentials.ChatGPTAccountID
+	account.CredentialFingerprint = NewCredentialFingerprint(credentials.ChatGPTAccountID, credentials.RefreshToken, auth.AuthIndex)
 	if credentials.ChatGPTAccountID == "" {
 		account.LastError = ""
 		account.Refresh = AccountRefreshState{}
 		if r.state.ApplyQuotaRefreshSuccessIfAdmissionCurrent(account, version, r.now()) {
 			publishSchedulerState(r.state, highestTierSet(r.runtimeRoster()), r.now())
 		}
-		return
+		return nil
 	}
 	account.QuotaReadStartedAt = r.now()
 	quota, err := r.fetchQuota(credentials, account.AuthID, version)
 	account.QuotaObservedAt = r.now()
 	if err != nil {
+		if readOnly && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			return err
+		}
 		if errors.Is(err, errCPAAdmissionChanged) {
-			return
+			return errLegacyRefreshNoOp
 		}
 		kind := RefreshFailureTransient
 		var statusErr quotaStatusError
@@ -1811,11 +2199,14 @@ func (r *QuotaRefresher) refreshAuthVersionedHeld(auth pluginapi.HostAuthFileEnt
 			kind = refreshFailureKind(statusErr.status)
 		}
 		r.upsertRefreshFailure(account, version, redactWithCredentials(err.Error(), credentials), kind)
-		return
+		return nil
 	}
 	if resetCredits, err := r.refreshResetCredits(credentials, account.AuthID, version); err != nil {
+		if readOnly && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			return err
+		}
 		if errors.Is(err, errCPAAdmissionChanged) {
-			return
+			return errLegacyRefreshNoOp
 		}
 		r.recordAdmissionLog(account.AuthID, version, "warn", "quota.reset_credits_failed", "主动重置次数刷新失败", map[string]any{"auth_id": account.AuthID, "error": redactWithCredentials(err.Error(), credentials)})
 	} else {
@@ -1833,6 +2224,7 @@ func (r *QuotaRefresher) refreshAuthVersionedHeld(auth pluginapi.HostAuthFileEnt
 		publishSchedulerState(r.state, highestTierSet(r.runtimeRoster()), r.now())
 		r.recordAdmissionLog(account.AuthID, version, "info", "quota.refresh_success", "账号额度刷新成功", map[string]any{"auth_id": account.AuthID})
 	}
+	return nil
 }
 
 func (r *QuotaRefresher) recordAdmissionLog(authID string, version uint64, level, event, message string, fields map[string]any) {

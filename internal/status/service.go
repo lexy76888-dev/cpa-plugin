@@ -1,6 +1,7 @@
 package status
 
 import (
+	"context"
 	"encoding/json"
 	"sync"
 )
@@ -12,7 +13,7 @@ type Service struct {
 }
 
 // Reconfigure 先撤销旧授权并收尾采集，配置无效时保持不可用。
-func (s *Service) Reconfigure(stored func() map[string]StoredQuota) {
+func (s *Service) Reconfigure(stored func() map[string]StoredQuota, refreshQuota func(context.Context) error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closeLocked()
@@ -20,6 +21,7 @@ func (s *Service) Reconfigure(stored func() map[string]StoredQuota) {
 	if err == nil {
 		s.engine = newEngine(c, key, token)
 		s.engine.storedQuota = stored
+		s.engine.refreshQuota = refreshQuota
 	}
 }
 

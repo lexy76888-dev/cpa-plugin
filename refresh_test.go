@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -2050,4 +2054,1109 @@ func waitUntil(timeout time.Duration, condition func() bool) bool {
 		time.Sleep(time.Millisecond)
 	}
 	return condition()
+}
+
+func newProductionRefreshTestRuntime(t *testing.T, now time.Time, host *sequenceProbeHost, enableProbe bool) *QuotaRefresher {
+	t.Helper()
+	cfg := DefaultConfig()
+	cfg.EnableResetProbe = enableProbe
+	state := NewPluginState(cfg)
+	state.ReplaceCPAAdmission(CPAAdmissionState{Observed: true, Priority: 9, AuthIDs: map[string]struct{}{"a": {}}})
+	roster := HostRosterSnapshot{
+		Capability:        CapabilityA,
+		Confirmed:         true,
+		BackgroundAllowed: true,
+		Health:            RosterHealthy,
+		Entries:           []RosterEntry{{ID: "a", AuthIndex: "idx", Provider: "codex", Priority: intPtr(9)}},
+	}
+	adapter := &rosterCredentialHost{host: host, roster: roster}
+	r, err := NewProductionQuotaRefresher(host, state, adapter, roster, filepath.Join(t.TempDir(), "state.json"), func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter.bindings = r.bindings
+	r.coordinator.opts.PropagationWait = func(context.Context, time.Duration) error { return nil }
+	if _, _, err := r.BootstrapBinding(context.Background(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.Stop)
+	return r
+}
+
+func TestLegacyRefreshClearsTemporaryExhaustedOnShiftedHealthyWindow(t *testing.T) {
+	now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+	oldReset := now.Add(2 * time.Hour)
+	newFiveReset := now.Add(5 * time.Hour)
+	weeklyReset := now.Add(6 * 24 * time.Hour)
+	host := newProbeFixtureHost()
+	host.quota = [][]byte{[]byte(fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_at":%q},"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_at":%q}}}`, newFiveReset.Format(time.RFC3339), weeklyReset.Format(time.RFC3339)))}
+	r := newProductionRefreshTestRuntime(t, now, host, false)
+
+	r.state.UpsertQuota(AccountState{
+		AuthID:             "a",
+		AuthIndex:          "idx",
+		Provider:           "codex",
+		LastSuccessAt:      now.Add(-10 * time.Minute),
+		QuotaReadStartedAt: now.Add(-10 * time.Minute),
+		QuotaObservedAt:    now.Add(-10 * time.Minute),
+		TemporaryExhausted: true,
+		TemporaryResetAt:   oldReset,
+		QuotaFailureAt:     now.Add(-time.Minute),
+		FailureFiveResetAt: oldReset,
+		Quota: ParsedQuota{
+			FiveHour:   &QuotaWindow{Kind: WindowFiveHour, ResetAt: oldReset},
+			LongWindow: &QuotaWindow{Kind: WindowWeekly, ResetAt: weeklyReset},
+		},
+	})
+	publishSchedulerState(r.state, map[string]struct{}{"a": {}}, now)
+
+	if err := r.RefreshOnce(); err != nil {
+		t.Fatalf("RefreshOnce() error = %v", err)
+	}
+
+	accounts := r.state.Snapshot(now).Accounts
+	if len(accounts) != 1 {
+		t.Fatalf("accounts len = %d, want 1", len(accounts))
+	}
+	if accounts[0].TemporaryExhausted || !accounts[0].TemporaryResetAt.IsZero() {
+		t.Fatalf("TemporaryExhausted=%v TemporaryResetAt=%v, want cleared", accounts[0].TemporaryExhausted, accounts[0].TemporaryResetAt)
+	}
+
+	persisted, err := r.runtimeStore.PersistentSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery, ok := persisted.QuotaRecoveries["a"]
+	if !ok {
+		t.Fatalf("QuotaRecoveries missing key \"a\": %#v", persisted.QuotaRecoveries)
+	}
+	if recovery.Observation.Source != "probe" {
+		t.Fatalf("recovery source = %q, want \"probe\"", recovery.Observation.Source)
+	}
+
+	pub := publishedSchedulerSnapshot.Load()
+	if pub == nil || len(pub.Accounts) != 1 || pub.Accounts[0].TemporaryUnavailable {
+		t.Fatalf("published snapshot = %#v, want TemporaryUnavailable=false", pub)
+	}
+}
+
+func TestLegacyRefreshPreservesTemporaryExhaustedOnConcurrentFailure(t *testing.T) {
+	now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+	oldReset := now.Add(2 * time.Hour)
+	newFiveReset := now.Add(5 * time.Hour)
+	weeklyReset := now.Add(6 * 24 * time.Hour)
+	host := newProbeFixtureHost()
+	host.gateDoURL = DefaultConfig().QuotaEndpoint
+	host.doStarted = make(chan struct{})
+	host.releaseDo = make(chan struct{})
+	host.quota = [][]byte{[]byte(fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_at":%q},"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_at":%q}}}`, newFiveReset.Format(time.RFC3339), weeklyReset.Format(time.RFC3339)))}
+	r := newProductionRefreshTestRuntime(t, now, host, false)
+
+	r.state.UpsertQuota(AccountState{
+		AuthID:             "a",
+		AuthIndex:          "idx",
+		Provider:           "codex",
+		LastSuccessAt:      now.Add(-10 * time.Minute),
+		QuotaReadStartedAt: now.Add(-10 * time.Minute),
+		QuotaObservedAt:    now.Add(-10 * time.Minute),
+		Quota: ParsedQuota{
+			FiveHour:   &QuotaWindow{Kind: WindowFiveHour, ResetAt: oldReset},
+			LongWindow: &QuotaWindow{Kind: WindowWeekly, ResetAt: weeklyReset},
+		},
+	})
+
+	done := make(chan error, 1)
+	go func() { done <- r.RefreshOnce() }()
+
+	select {
+	case <-host.doStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for quota request to start")
+	}
+	// 在读取开始后注入同刻/更新的配额失败，模拟在途并发失败。
+	r.state.MarkAccountTemporaryExhausted("a", oldReset, "usage_limit_reached", now)
+	close(host.releaseDo)
+
+	if err := <-done; err != nil {
+		t.Fatalf("RefreshOnce() error = %v", err)
+	}
+	accounts := r.state.Snapshot(now).Accounts
+	if len(accounts) != 1 || !accounts[0].TemporaryExhausted {
+		t.Fatalf("accounts = %#v, want TemporaryExhausted=true preserved", accounts)
+	}
+	persisted, err := r.runtimeStore.PersistentSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(persisted.QuotaRecoveries) != 0 {
+		t.Fatalf("QuotaRecoveries = %#v, want empty on concurrent failure", persisted.QuotaRecoveries)
+	}
+}
+
+func TestLegacyRefreshPreservesTemporaryExhaustedWhenWindowUnshifted(t *testing.T) {
+	now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+	oldReset := now.Add(2 * time.Hour)
+	weeklyReset := now.Add(6 * 24 * time.Hour)
+	host := newProbeFixtureHost()
+	host.quota = [][]byte{[]byte(fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":95,"limit_window_seconds":18000,"reset_at":%q},"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_at":%q}}}`, oldReset.Format(time.RFC3339), weeklyReset.Format(time.RFC3339)))}
+	r := newProductionRefreshTestRuntime(t, now, host, false)
+
+	r.state.UpsertQuota(AccountState{
+		AuthID:             "a",
+		AuthIndex:          "idx",
+		Provider:           "codex",
+		LastSuccessAt:      now.Add(-10 * time.Minute),
+		QuotaReadStartedAt: now.Add(-10 * time.Minute),
+		QuotaObservedAt:    now.Add(-10 * time.Minute),
+		TemporaryExhausted: true,
+		TemporaryResetAt:   oldReset,
+		QuotaFailureAt:     now.Add(-time.Minute),
+		FailureFiveResetAt: oldReset,
+		Quota: ParsedQuota{
+			FiveHour:   &QuotaWindow{Kind: WindowFiveHour, ResetAt: oldReset},
+			LongWindow: &QuotaWindow{Kind: WindowWeekly, ResetAt: weeklyReset},
+		},
+	})
+
+	if err := r.RefreshOnce(); err != nil {
+		t.Fatalf("RefreshOnce() error = %v", err)
+	}
+	accounts := r.state.Snapshot(now).Accounts
+	if len(accounts) != 1 || !accounts[0].TemporaryExhausted || !accounts[0].TemporaryResetAt.Equal(oldReset) {
+		t.Fatalf("accounts = %#v, want TemporaryExhausted preserved on unshifted window", accounts)
+	}
+	persisted, err := r.runtimeStore.PersistentSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(persisted.QuotaRecoveries) != 0 {
+		t.Fatalf("QuotaRecoveries = %#v, want empty when window unshifted", persisted.QuotaRecoveries)
+	}
+}
+
+func TestLegacyRefreshClearsExpiredTemporaryExhaustedOnHealthyQuota(t *testing.T) {
+	now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+	expiredReset := now.Add(-10 * time.Minute)
+	newFiveReset := now.Add(5 * time.Hour)
+	weeklyReset := now.Add(6 * 24 * time.Hour)
+	host := newProbeFixtureHost()
+	host.quota = [][]byte{[]byte(fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":5,"limit_window_seconds":18000,"reset_at":%q},"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_at":%q}}}`, newFiveReset.Format(time.RFC3339), weeklyReset.Format(time.RFC3339)))}
+	r := newProductionRefreshTestRuntime(t, now, host, false)
+
+	r.state.UpsertQuota(AccountState{
+		AuthID:             "a",
+		AuthIndex:          "idx",
+		Provider:           "codex",
+		LastSuccessAt:      now.Add(-2 * time.Hour),
+		QuotaReadStartedAt: now.Add(-2 * time.Hour),
+		QuotaObservedAt:    now.Add(-2 * time.Hour),
+		TemporaryExhausted: true,
+		TemporaryResetAt:   expiredReset,
+		QuotaFailureAt:     now.Add(-time.Hour),
+	})
+
+	if err := r.RefreshOnce(); err != nil {
+		t.Fatalf("RefreshOnce() error = %v", err)
+	}
+	accounts := r.state.Snapshot(now).Accounts
+	if len(accounts) != 1 || accounts[0].TemporaryExhausted || !accounts[0].TemporaryResetAt.IsZero() {
+		t.Fatalf("accounts = %#v, want expired TemporaryExhausted cleared", accounts)
+	}
+	persisted, err := r.runtimeStore.PersistentSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery, ok := persisted.QuotaRecoveries["a"]
+	if !ok || recovery.Observation.Source != "probe" {
+		t.Fatalf("QuotaRecoveries = %#v, want queued probe recovery", persisted.QuotaRecoveries)
+	}
+}
+
+func TestRefreshManualBehavior(t *testing.T) {
+	t.Run("keeps dormant, zero write side effects, and clears in-memory temporary exhausted", func(t *testing.T) {
+		now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+		oldReset := now.Add(2 * time.Hour)
+		newFiveReset := now.Add(5 * time.Hour)
+		weeklyReset := now.Add(6 * 24 * time.Hour)
+		host := newProbeFixtureHost()
+		host.quota = [][]byte{[]byte(fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_at":%q},"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_at":%q}}}`, newFiveReset.Format(time.RFC3339), weeklyReset.Format(time.RFC3339)))}
+		r := newProductionRefreshTestRuntime(t, now, host, true)
+		r.state.UpsertQuota(AccountState{
+			AuthID:             "a",
+			AuthIndex:          "idx",
+			Provider:           "codex",
+			LastSuccessAt:      now.Add(-10 * time.Minute),
+			QuotaReadStartedAt: now.Add(-10 * time.Minute),
+			QuotaObservedAt:    now.Add(-10 * time.Minute),
+			TemporaryExhausted: true,
+			TemporaryResetAt:   oldReset,
+			QuotaFailureAt:     now.Add(-time.Minute),
+			FailureFiveResetAt: oldReset,
+			Quota: ParsedQuota{
+				FiveHour:   &QuotaWindow{Kind: WindowFiveHour, ResetAt: oldReset},
+				LongWindow: &QuotaWindow{Kind: WindowWeekly, ResetAt: weeklyReset},
+			},
+		})
+		if mode := r.refreshController.Mode(now); mode != RefreshModeDormant {
+			t.Fatalf("initial mode = %q, want Dormant", mode)
+		}
+
+		if err := r.RefreshManual(context.Background()); err != nil {
+			t.Fatalf("RefreshManual() error = %v", err)
+		}
+		if mode := r.refreshController.Mode(now); mode != RefreshModeDormant {
+			t.Fatalf("mode after RefreshManual = %q, want Dormant", mode)
+		}
+		if hasPendingProbeWindows(r.probeController.Snapshot()) {
+			t.Fatal("RefreshManual armed pending probe window, want zero probe side effects")
+		}
+		persisted, err := r.runtimeStore.PersistentSnapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(persisted.QuotaRecoveries) != 0 {
+			t.Fatalf("QuotaRecoveries = %#v, want empty on read-only snapshot refresh", persisted.QuotaRecoveries)
+		}
+		accounts := r.state.Snapshot(now).Accounts
+		if len(accounts) != 1 || accounts[0].TemporaryExhausted || !accounts[0].TemporaryResetAt.IsZero() {
+			t.Fatalf("accounts = %#v, want in-memory TemporaryExhausted cleared", accounts)
+		}
+		host.mu.Lock()
+		requests := append([]pluginapi.HTTPRequest(nil), host.requests...)
+		host.mu.Unlock()
+		for _, req := range requests {
+			if req.URL == codexResetProbeEndpoint {
+				t.Fatalf("RefreshManual sent probe POST %q, want skipped", req.URL)
+			}
+		}
+	})
+
+	t.Run("coalesces concurrent calls", func(t *testing.T) {
+		now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+		newFiveReset := now.Add(5 * time.Hour)
+		weeklyReset := now.Add(6 * 24 * time.Hour)
+		host := newProbeFixtureHost()
+		host.gateDoURL = DefaultConfig().QuotaEndpoint
+		host.doStarted = make(chan struct{})
+		host.releaseDo = make(chan struct{})
+		host.quota = [][]byte{[]byte(fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":5,"limit_window_seconds":18000,"reset_at":%q},"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_at":%q}}}`, newFiveReset.Format(time.RFC3339), weeklyReset.Format(time.RFC3339)))}
+		r := newProductionRefreshTestRuntime(t, now, host, false)
+
+		err1 := make(chan error, 1)
+		err2 := make(chan error, 1)
+		go func() { err1 <- r.RefreshManual(context.Background()) }()
+		select {
+		case <-host.doStarted:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for first RefreshManual")
+		}
+		go func() { err2 <- r.RefreshManual(context.Background()) }()
+		time.Sleep(30 * time.Millisecond)
+
+		close(host.releaseDo)
+		if e1 := <-err1; e1 != nil {
+			t.Fatalf("first RefreshManual error = %v", e1)
+		}
+		if e2 := <-err2; e2 != nil {
+			t.Fatalf("second RefreshManual error = %v", e2)
+		}
+
+		host.mu.Lock()
+		quotaCalls := 0
+		for _, url := range host.urls {
+			if url == DefaultConfig().QuotaEndpoint {
+				quotaCalls++
+			}
+		}
+		host.mu.Unlock()
+		if quotaCalls != 1 {
+			t.Fatalf("quota calls = %d, want 1 coalesced full refresh", quotaCalls)
+		}
+	})
+
+	t.Run("returns promptly on context cancel", func(t *testing.T) {
+		now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+		newFiveReset := now.Add(5 * time.Hour)
+		weeklyReset := now.Add(6 * 24 * time.Hour)
+		host := newProbeFixtureHost()
+		host.gateDoURL = DefaultConfig().QuotaEndpoint
+		host.doStarted = make(chan struct{})
+		host.releaseDo = make(chan struct{})
+		released := false
+		t.Cleanup(func() {
+			if !released {
+				close(host.releaseDo)
+			}
+		})
+		host.quota = [][]byte{[]byte(fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":5,"limit_window_seconds":18000,"reset_at":%q},"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_at":%q}}}`, newFiveReset.Format(time.RFC3339), weeklyReset.Format(time.RFC3339)))}
+		r := newProductionRefreshTestRuntime(t, now, host, false)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- r.RefreshManual(ctx) }()
+
+		select {
+		case <-host.doStarted:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for RefreshManual HTTP call")
+		}
+		cancel()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("RefreshManual error = %v, want context.Canceled", err)
+			}
+		case <-time.After(200 * time.Millisecond):
+			t.Fatal("RefreshManual blocked after context cancellation")
+		}
+		close(host.releaseDo)
+		released = true
+	})
+}
+
+type saveCountingProbeHost struct {
+	*sequenceProbeHost
+	saveMu    sync.Mutex
+	saveCalls int
+}
+
+func (h *saveCountingProbeHost) SaveAuth(name string, raw json.RawMessage) error {
+	h.saveMu.Lock()
+	h.saveCalls++
+	h.saveMu.Unlock()
+	return h.sequenceProbeHost.SaveAuth(name, raw)
+}
+
+func (h *saveCountingProbeHost) saveCount() int {
+	h.saveMu.Lock()
+	defer h.saveMu.Unlock()
+	return h.saveCalls
+}
+
+func TestRefreshManualSkipsExpiredAccessTokenRefresh(t *testing.T) {
+	now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+	expiredAt := now.Add(-time.Hour).Format(time.RFC3339)
+	baseHost := newProbeFixtureHost()
+	baseHost.auth.JSON = json.RawMessage(fmt.Sprintf(`{"access_token":"old-access","refresh_token":"refresh","account_id":"acct","expired":%q}`, expiredAt))
+	host := &saveCountingProbeHost{sequenceProbeHost: baseHost}
+
+	cfg := DefaultConfig()
+	state := NewPluginState(cfg)
+	state.ReplaceCPAAdmission(CPAAdmissionState{Observed: true, Priority: 9, AuthIDs: map[string]struct{}{"a": {}}})
+	roster := HostRosterSnapshot{
+		Capability:        CapabilityA,
+		Confirmed:         true,
+		BackgroundAllowed: true,
+		Health:            RosterHealthy,
+		Entries:           []RosterEntry{{ID: "a", AuthIndex: "idx", Provider: "codex", Priority: intPtr(9)}},
+	}
+	adapter := &rosterCredentialHost{host: host, roster: roster}
+	r, err := NewProductionQuotaRefresher(host, state, adapter, roster, filepath.Join(t.TempDir(), "state.json"), func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter.bindings = r.bindings
+	r.coordinator.opts.PropagationWait = func(context.Context, time.Duration) error { return nil }
+	if _, _, err := r.BootstrapBinding(context.Background(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.Stop)
+
+	prevSuccess := now.Add(-10 * time.Minute)
+	used := 25.0
+	r.state.UpsertQuota(AccountState{
+		AuthID:          "a",
+		AuthIndex:       "idx",
+		Provider:        "codex",
+		LastSuccessAt:   prevSuccess,
+		QuotaObservedAt: prevSuccess,
+		Quota: ParsedQuota{
+			FiveHour: &QuotaWindow{Kind: WindowFiveHour, UsedPercent: &used, ResetAt: now.Add(4 * time.Hour)},
+		},
+	})
+
+	if err := r.RefreshManual(context.Background()); err != nil {
+		t.Fatalf("RefreshManual() error = %v", err)
+	}
+	if host.saveCount() != 0 {
+		t.Fatalf("SaveAuth calls = %d, want 0", host.saveCount())
+	}
+	baseHost.mu.Lock()
+	urls := append([]string(nil), baseHost.urls...)
+	baseHost.mu.Unlock()
+	for _, u := range urls {
+		if u == codexTokenEndpoint {
+			t.Fatalf("unexpected OAuth token refresh POST to %q", u)
+		}
+	}
+	accounts := r.state.Snapshot(now).Accounts
+	if len(accounts) != 1 || !accounts[0].LastSuccessAt.Equal(prevSuccess) || accounts[0].LastError != "" {
+		t.Fatalf("accounts = %#v, want existing healthy observation preserved", accounts)
+	}
+}
+
+func TestLegacyRefreshRejectsMismatchedCredentialFingerprint(t *testing.T) {
+	now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+	oldReset := now.Add(2 * time.Hour)
+	newFiveReset := now.Add(5 * time.Hour)
+	weeklyReset := now.Add(6 * 24 * time.Hour)
+	host := newProbeFixtureHost()
+	host.quota = [][]byte{[]byte(fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_at":%q},"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_at":%q}}}`, newFiveReset.Format(time.RFC3339), weeklyReset.Format(time.RFC3339)))}
+	r := newProductionRefreshTestRuntime(t, now, host, false)
+
+	prevSuccess := now.Add(-10 * time.Minute)
+	r.state.UpsertQuota(AccountState{
+		AuthID:             "a",
+		AuthIndex:          "idx",
+		Provider:           "codex",
+		LastSuccessAt:      prevSuccess,
+		QuotaReadStartedAt: prevSuccess,
+		QuotaObservedAt:    prevSuccess,
+		TemporaryExhausted: true,
+		TemporaryResetAt:   oldReset,
+		QuotaFailureAt:     now.Add(-time.Minute),
+		FailureFiveResetAt: oldReset,
+		Quota: ParsedQuota{
+			FiveHour:   &QuotaWindow{Kind: WindowFiveHour, ResetAt: oldReset},
+			LongWindow: &QuotaWindow{Kind: WindowWeekly, ResetAt: weeklyReset},
+		},
+	})
+
+	// 外部替换了宿主凭据（新账号/新 refresh_token），与已绑定指纹不一致。
+	host.mu.Lock()
+	host.auth.JSON = json.RawMessage(`{"access_token":"other-access","refresh_token":"other-refresh","account_id":"other-acct"}`)
+	host.mu.Unlock()
+
+	if err := r.RefreshOnce(); err != nil {
+		t.Fatalf("RefreshOnce() error = %v", err)
+	}
+	accounts := r.state.Snapshot(now).Accounts
+	if len(accounts) != 1 || !accounts[0].TemporaryExhausted || !accounts[0].LastSuccessAt.Equal(prevSuccess) {
+		t.Fatalf("accounts = %#v, want TemporaryExhausted kept and state unpolluted", accounts)
+	}
+	persisted, err := r.runtimeStore.PersistentSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(persisted.QuotaRecoveries) != 0 {
+		t.Fatalf("QuotaRecoveries = %#v, want empty on mismatched fingerprint", persisted.QuotaRecoveries)
+	}
+}
+
+func TestLegacyRefreshPreservesQuotaObservationWhenRecoveryQueueFull(t *testing.T) {
+	now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+	oldReset := now.Add(2 * time.Hour)
+	newFiveReset := now.Add(5 * time.Hour)
+	weeklyReset := now.Add(6 * 24 * time.Hour)
+	host := newProbeFixtureHost()
+	host.quota = [][]byte{[]byte(fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":5,"limit_window_seconds":18000,"reset_at":%q},"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_at":%q}}}`, newFiveReset.Format(time.RFC3339), weeklyReset.Format(time.RFC3339)))}
+	r := newProductionRefreshTestRuntime(t, now, host, false)
+
+	// 预填 128 条待恢复项，触发 recovery_queue_full。
+	if _, err := r.runtimeStore.Update(func(s *PersistentState) error {
+		s.QuotaRecoveries = make(map[string]quotaRecovery, 128)
+		for i := 0; i < 128; i++ {
+			id := fmt.Sprintf("other-%d", i)
+			s.QuotaRecoveries[id] = quotaRecovery{
+				Observation: quotaObservation{Binding: RuntimeBinding{AuthID: id}, ObservedAt: now},
+				NextAt:      now,
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r.state.UpsertQuota(AccountState{
+		AuthID:             "a",
+		AuthIndex:          "idx",
+		Provider:           "codex",
+		LastSuccessAt:      now.Add(-10 * time.Minute),
+		QuotaReadStartedAt: now.Add(-10 * time.Minute),
+		QuotaObservedAt:    now.Add(-10 * time.Minute),
+		TemporaryExhausted: true,
+		TemporaryResetAt:   oldReset,
+		QuotaFailureAt:     now.Add(-time.Minute),
+		FailureFiveResetAt: oldReset,
+		Quota: ParsedQuota{
+			FiveHour:   &QuotaWindow{Kind: WindowFiveHour, ResetAt: oldReset},
+			LongWindow: &QuotaWindow{Kind: WindowWeekly, ResetAt: weeklyReset},
+		},
+	})
+
+	if err := r.RefreshOnce(); err != nil {
+		t.Fatalf("RefreshOnce() error = %v", err)
+	}
+	accounts := r.state.Snapshot(now).Accounts
+	if len(accounts) != 1 {
+		t.Fatalf("accounts len = %d, want 1", len(accounts))
+	}
+	if !accounts[0].LastSuccessAt.Equal(now) || accounts[0].Quota.FiveHour == nil || !accounts[0].Quota.FiveHour.ResetAt.Equal(newFiveReset) {
+		t.Fatalf("quota observation lost: %#v", accounts[0])
+	}
+	if !accounts[0].TemporaryExhausted {
+		t.Fatalf("TemporaryExhausted = false, want preserved when recovery queue fails")
+	}
+	foundLog := false
+	for _, entry := range r.state.Snapshot(now).Logs {
+		if entry.Event == "quota.recovery_pending" && entry.Level == "warn" {
+			foundLog = true
+			break
+		}
+	}
+	if !foundLog {
+		t.Fatalf("expected warn log quota.recovery_pending, logs=%#v", r.state.Snapshot(now).Logs)
+	}
+}
+
+func TestQuotaRecoveryRefetchesQuotaWhenResetProbeDisabled(t *testing.T) {
+	now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+	newFiveReset := now.Add(5 * time.Hour)
+	weeklyReset := now.Add(6 * 24 * time.Hour)
+	host := newProbeFixtureHost()
+	host.quota = [][]byte{[]byte(fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":5,"limit_window_seconds":18000,"reset_at":%q},"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_at":%q}}}`, newFiveReset.Format(time.RFC3339), weeklyReset.Format(time.RFC3339)))}
+	r := newProductionRefreshTestRuntime(t, now, host, false)
+
+	var recoveredMu sync.Mutex
+	recoveredCalled := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/usage-service/quota-cooldowns":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []cooldownRecord{{
+					AuthFileName: "a.json",
+					AuthIndex:    "idx",
+					Provider:     "codex",
+					Owner:        "cpamp_usage_429",
+					Reason:       "codex_usage_limit_reached",
+					DisabledAt:   now.Add(-30 * time.Minute).UnixMilli(),
+					UpdatedAt:    now.Add(-30 * time.Minute).UnixMilli(),
+				}},
+			})
+		case "/usage-service/quota-cooldowns/recover-verified":
+			recoveredMu.Lock()
+			recoveredCalled = true
+			recoveredMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"recovered": true})
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfgPath := filepath.Join(filepath.Dir(r.runtimeStore.path), "cpamp-recovery.json")
+	cfgBytes, err := json.Marshal(recoveryConfig{URL: srv.URL, Key: "test-key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	b, ok := r.bindings.Lookup("a")
+	if !ok {
+		t.Fatal("binding missing")
+	}
+	job := quotaRecovery{
+		Observation: quotaObservation{
+			Binding:    b,
+			StartedAt:  now.Add(-5 * time.Minute),
+			ObservedAt: now.Add(-5 * time.Minute),
+			Verified:   true,
+			Source:     "probe",
+		},
+		Attempts: 1,
+	}
+	intent := Intent{
+		AuthID:      "a",
+		Instance:    b.Instance,
+		Generation:  TierGeneration(b.Generation),
+		Class:       OperationQuotaRecovery,
+		Source:      SourceManualRefresh,
+		Token:       b.ExecutionToken(1),
+		Login:       b.Login,
+		Fingerprint: b.Fingerprint,
+		Payload:     job,
+	}
+	res := r.coordinator.Submit(intent).Await(context.Background())
+	if res.Err != nil {
+		t.Fatalf("runQuotaRecovery error = %v", res.Err)
+	}
+	if ok, _ := res.Value.(bool); !ok {
+		t.Fatalf("runQuotaRecovery result.Value = %#v, want true", res.Value)
+	}
+
+	recoveredMu.Lock()
+	called := recoveredCalled
+	recoveredMu.Unlock()
+	if !called {
+		t.Fatal("expected recover-verified HTTP call")
+	}
+	host.mu.Lock()
+	urls := append([]string(nil), host.urls...)
+	host.mu.Unlock()
+	fetchedQuota := false
+	for _, u := range urls {
+		if u == DefaultConfig().QuotaEndpoint {
+			fetchedQuota = true
+			break
+		}
+	}
+	if !fetchedQuota {
+		t.Fatalf("expected runQuotaRecovery to refetch quota with EnableResetProbe=false, urls=%v", urls)
+	}
+}
+
+func TestRefreshManualPropagatesListAuthsErrorToInitiatorAndWaiters(t *testing.T) {
+	now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+	host := &fakeHostClient{
+		listStarted: make(chan struct{}, 1),
+		releaseList: make(chan struct{}),
+		listErr:     errors.New("host list failed"),
+	}
+	store := NewPluginState(DefaultConfig())
+	store.ReplaceCPAAdmission(CPAAdmissionState{Observed: true, Priority: 1, AuthIDs: map[string]struct{}{"auth-1": {}}})
+	r := NewQuotaRefresher(host, store, func() time.Time { return now })
+	var releaseOnce sync.Once
+	t.Cleanup(r.Stop)
+	t.Cleanup(func() { releaseOnce.Do(func() { close(host.releaseList) }) })
+
+	err1 := make(chan error, 1)
+	err2 := make(chan error, 1)
+	go func() { err1 <- r.RefreshManual(context.Background()) }()
+	select {
+	case <-host.listStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for ListAuths")
+	}
+	go func() { err2 <- r.RefreshManual(context.Background()) }()
+	time.Sleep(30 * time.Millisecond)
+
+	releaseOnce.Do(func() { close(host.releaseList) })
+	e1 := <-err1
+	e2 := <-err2
+	if e1 == nil || !strings.Contains(e1.Error(), "host list failed") {
+		t.Fatalf("initiator error = %v, want host list failed", e1)
+	}
+	if e2 == nil || !strings.Contains(e2.Error(), "host list failed") {
+		t.Fatalf("waiter error = %v, want host list failed", e2)
+	}
+}
+
+func TestRefreshManualStopsDispatchingRemainingAccountsOnCancel(t *testing.T) {
+	now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+	tokA := makeUnsignedJWT(t, map[string]any{"chatgpt_account_id": "acct-a"})
+	tokB := makeUnsignedJWT(t, map[string]any{"chatgpt_account_id": "acct-b"})
+	host := &fakeHostClient{
+		authList: []pluginapi.HostAuthFileEntry{
+			{ID: "a", AuthIndex: "idx-a", Provider: "codex", Priority: 1},
+			{ID: "b", AuthIndex: "idx-b", Provider: "codex", Priority: 1},
+		},
+		authJSON: map[string]json.RawMessage{
+			"idx-a": json.RawMessage(`{"access_token":"access-a","id_token":"` + tokA + `"}`),
+			"idx-b": json.RawMessage(`{"access_token":"access-b","id_token":"` + tokB + `"}`),
+		},
+		expectedAuthByAccount: map[string]string{
+			"acct-a": "Bearer access-a",
+			"acct-b": "Bearer access-b",
+		},
+		httpBody:  []byte(`{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000,"reset_after_seconds":3600},"secondary_window":{"used_percent":20,"limit_window_seconds":604800,"reset_after_seconds":86400}}}`),
+		doStarted: make(chan struct{}, 1),
+		releaseDo: make(chan struct{}),
+	}
+	cfg := DefaultConfig()
+	cfg.MaxRefreshConcurrency = 1
+	store := NewPluginState(cfg)
+	store.ReplaceCPAAdmission(CPAAdmissionState{Observed: true, Priority: 1, AuthIDs: map[string]struct{}{"a": {}, "b": {}}})
+	r := NewQuotaRefresher(host, store, func() time.Time { return now })
+	var releaseOnce sync.Once
+	t.Cleanup(r.Stop)
+	t.Cleanup(func() { releaseOnce.Do(func() { close(host.releaseDo) }) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- r.RefreshManual(ctx) }()
+
+	select {
+	case <-host.doStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first account HTTP call")
+	}
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RefreshManual error = %v, want context.Canceled", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("RefreshManual blocked after cancel")
+	}
+
+	releaseOnce.Do(func() { close(host.releaseDo) })
+	r.wg.Wait()
+	if calls := host.httpCallCount(); calls != 1 {
+		t.Fatalf("http calls = %d, want 1 (remaining account must not be dispatched)", calls)
+	}
+}
+
+func TestRefreshManualPendingCooldownRecoveryQueuedBySubsequentRefresh(t *testing.T) {
+	now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+	oldReset := now.Add(2 * time.Hour)
+	newFiveReset := now.Add(5 * time.Hour)
+	weeklyReset := now.Add(6 * 24 * time.Hour)
+	quotaBody := []byte(fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_at":%q},"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_at":%q}}}`, newFiveReset.Format(time.RFC3339), weeklyReset.Format(time.RFC3339)))
+
+	host := newProbeFixtureHost()
+	host.quota = [][]byte{quotaBody, quotaBody}
+	r := newProductionRefreshTestRuntime(t, now, host, false)
+	r.state.UpsertQuota(AccountState{
+		AuthID:             "a",
+		AuthIndex:          "idx",
+		Provider:           "codex",
+		LastSuccessAt:      now.Add(-10 * time.Minute),
+		QuotaReadStartedAt: now.Add(-10 * time.Minute),
+		QuotaObservedAt:    now.Add(-10 * time.Minute),
+		TemporaryExhausted: true,
+		TemporaryResetAt:   oldReset,
+		QuotaFailureAt:     now.Add(-time.Minute),
+		FailureFiveResetAt: oldReset,
+		Quota: ParsedQuota{
+			FiveHour:   &QuotaWindow{Kind: WindowFiveHour, ResetAt: oldReset},
+			LongWindow: &QuotaWindow{Kind: WindowWeekly, ResetAt: weeklyReset},
+		},
+	})
+
+	if err := r.RefreshManual(context.Background()); err != nil {
+		t.Fatalf("RefreshManual() error = %v", err)
+	}
+	accounts := r.state.Snapshot(now).Accounts
+	if len(accounts) != 1 || accounts[0].TemporaryExhausted || !accounts[0].PendingCooldownRecovery {
+		t.Fatalf("after RefreshManual accounts = %#v, want TemporaryExhausted=false and PendingCooldownRecovery=true", accounts)
+	}
+	persisted, err := r.runtimeStore.PersistentSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(persisted.QuotaRecoveries) != 0 {
+		t.Fatalf("QuotaRecoveries after RefreshManual = %#v, want empty", persisted.QuotaRecoveries)
+	}
+
+	if err := r.RefreshOnce(); err != nil {
+		t.Fatalf("RefreshOnce() error = %v", err)
+	}
+	accounts = r.state.Snapshot(now).Accounts
+	if len(accounts) != 1 || accounts[0].PendingCooldownRecovery {
+		t.Fatalf("after RefreshOnce accounts = %#v, want PendingCooldownRecovery=false", accounts)
+	}
+	persisted, err = r.runtimeStore.PersistentSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec, ok := persisted.QuotaRecoveries["a"]; !ok || rec.Observation.Source != "probe" {
+		t.Fatalf("QuotaRecoveries after RefreshOnce = %#v, want queued probe recovery", persisted.QuotaRecoveries)
+	}
+}
+
+func TestLegacyRefreshRegistersAccountWithoutChatGPTAccountIDWhenFingerprintMatches(t *testing.T) {
+	now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+	host := newProbeFixtureHost()
+	host.auth.JSON = json.RawMessage(`{"access_token":"access","refresh_token":"refresh"}`)
+	r := newProductionRefreshTestRuntime(t, now, host, false)
+
+	if err := r.RefreshOnce(); err != nil {
+		t.Fatalf("RefreshOnce() error = %v", err)
+	}
+	accounts := r.state.Snapshot(now).Accounts
+	if len(accounts) != 1 {
+		t.Fatalf("accounts len = %d, want 1", len(accounts))
+	}
+	if accounts[0].AuthID != "a" || accounts[0].ChatGPTAccountID != "" || accounts[0].LastError != "" {
+		t.Fatalf("account = %#v, want registered without error", accounts[0])
+	}
+}
+
+func TestLegacyRefreshAllowsOwnedTokenRotationBeforeRosterSync(t *testing.T) {
+	now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+	oldReset := now.Add(2 * time.Hour)
+	newFiveReset := now.Add(5 * time.Hour)
+	weeklyReset := now.Add(6 * 24 * time.Hour)
+	quotaBody := []byte(fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":5,"limit_window_seconds":18000,"reset_at":%q},"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_at":%q}}}`, newFiveReset.Format(time.RFC3339), weeklyReset.Format(time.RFC3339)))
+
+	host := newProbeFixtureHost()
+	host.auth.JSON = json.RawMessage(fmt.Sprintf(`{"access_token":"access-1","refresh_token":"refresh-1","account_id":"acct","expired":%q}`, now.Add(-time.Hour).Format(time.RFC3339)))
+	host.quota = [][]byte{
+		[]byte(`{"access_token":"fresh-access","refresh_token":"fresh-refresh","expires_in":3600}`),
+		quotaBody,
+		quotaBody,
+	}
+	r := newProductionRefreshTestRuntime(t, now, host, false)
+
+	// 第一轮：触发自有 OAuth token 轮换（refresh-1 -> fresh-refresh），但尚未执行名册同步，binding.Fingerprint 仍为旧指纹。
+	if err := r.RefreshOnce(); err != nil {
+		t.Fatalf("first RefreshOnce() error = %v", err)
+	}
+
+	// 宿主持有轮换后的新凭据，且账号处于临时耗尽状态。
+	host.mu.Lock()
+	host.auth.JSON = json.RawMessage(fmt.Sprintf(`{"access_token":"fresh-access","refresh_token":"fresh-refresh","account_id":"acct","expired":%q}`, now.Add(time.Hour).Format(time.RFC3339)))
+	host.mu.Unlock()
+	r.state.UpsertQuota(AccountState{
+		AuthID:             "a",
+		AuthIndex:          "idx",
+		Provider:           "codex",
+		LastSuccessAt:      now.Add(-time.Minute),
+		QuotaReadStartedAt: now.Add(-time.Minute),
+		QuotaObservedAt:    now.Add(-time.Minute),
+		TemporaryExhausted: true,
+		TemporaryResetAt:   oldReset,
+		QuotaFailureAt:     now.Add(-30 * time.Second),
+		FailureFiveResetAt: oldReset,
+		Quota: ParsedQuota{
+			FiveHour:   &QuotaWindow{Kind: WindowFiveHour, ResetAt: oldReset},
+			LongWindow: &QuotaWindow{Kind: WindowWeekly, ResetAt: weeklyReset},
+		},
+	})
+
+	// 第二轮：未同步名册前仍应放行自有轮换凭据并恢复临时耗尽。
+	if err := r.RefreshOnce(); err != nil {
+		t.Fatalf("second RefreshOnce() error = %v", err)
+	}
+	accounts := r.state.Snapshot(now).Accounts
+	if len(accounts) != 1 || accounts[0].TemporaryExhausted || accounts[0].LastError != "" {
+		t.Fatalf("after owned rotation accounts = %#v, want TemporaryExhausted cleared", accounts)
+	}
+	persisted, err := r.runtimeStore.PersistentSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := persisted.QuotaRecoveries["a"]; !ok {
+		t.Fatalf("QuotaRecoveries = %#v, want queued recovery after owned rotation", persisted.QuotaRecoveries)
+	}
+}
+
+func TestRefreshManualDoesNotSwallowConcurrentManagementRefreshes(t *testing.T) {
+	t.Run("queues RefreshSoon behind in-flight RefreshManual", func(t *testing.T) {
+		now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+		tok := makeUnsignedJWT(t, map[string]any{"chatgpt_account_id": "acct-a"})
+		host := &fakeHostClient{
+			authList:  []pluginapi.HostAuthFileEntry{{ID: "a", AuthIndex: "idx-a", Provider: "codex", Priority: 1}},
+			authJSON:  map[string]json.RawMessage{"idx-a": json.RawMessage(`{"access_token":"access-1","id_token":"` + tok + `"}`)},
+			httpBody:  []byte(`{"rate_limit":{"primary_window":{"used_percent":5,"limit_window_seconds":18000,"reset_after_seconds":3600},"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_after_seconds":86400}}}`),
+			doStarted: make(chan struct{}, 2),
+			releaseDo: make(chan struct{}),
+		}
+		store := NewPluginState(DefaultConfig())
+		store.ReplaceCPAAdmission(CPAAdmissionState{Observed: true, Priority: 1, AuthIDs: map[string]struct{}{"a": {}}})
+		r := NewQuotaRefresher(host, store, func() time.Time { return now })
+		var releaseOnce sync.Once
+		t.Cleanup(r.Stop)
+		t.Cleanup(func() { releaseOnce.Do(func() { close(host.releaseDo) }) })
+
+		manualDone := make(chan error, 1)
+		go func() { manualDone <- r.RefreshManual(context.Background()) }()
+		select {
+		case <-host.doStarted:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for RefreshManual")
+		}
+
+		// 在只读 RefreshManual 在途期间发起 RefreshSoon。
+		r.RefreshSoon()
+		releaseOnce.Do(func() { close(host.releaseDo) })
+
+		if err := <-manualDone; err != nil {
+			t.Fatalf("RefreshManual() error = %v", err)
+		}
+		r.wg.Wait()
+		quotaCalls := 0
+		for _, u := range host.requestedURLs() {
+			if u == DefaultConfig().QuotaEndpoint {
+				quotaCalls++
+			}
+		}
+		if quotaCalls != 2 {
+			t.Fatalf("quota calls = %d, want 2 (RefreshManual + queued RefreshSoon)", quotaCalls)
+		}
+	})
+
+	t.Run("queues RefreshOneSoon behind in-flight RefreshManual", func(t *testing.T) {
+		now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+		tok := makeUnsignedJWT(t, map[string]any{"chatgpt_account_id": "acct-a"})
+		host := &fakeHostClient{
+			authList:  []pluginapi.HostAuthFileEntry{{ID: "a", AuthIndex: "idx-a", Provider: "codex", Priority: 1}},
+			authJSON:  map[string]json.RawMessage{"idx-a": json.RawMessage(`{"access_token":"access-1","id_token":"` + tok + `"}`)},
+			httpBody:  []byte(`{"rate_limit":{"primary_window":{"used_percent":5,"limit_window_seconds":18000,"reset_after_seconds":3600},"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_after_seconds":86400}}}`),
+			doStarted: make(chan struct{}, 2),
+			releaseDo: make(chan struct{}),
+		}
+		store := NewPluginState(DefaultConfig())
+		store.ReplaceCPAAdmission(CPAAdmissionState{Observed: true, Priority: 1, AuthIDs: map[string]struct{}{"a": {}}})
+		r := NewQuotaRefresher(host, store, func() time.Time { return now })
+		var releaseOnce sync.Once
+		t.Cleanup(r.Stop)
+		t.Cleanup(func() { releaseOnce.Do(func() { close(host.releaseDo) }) })
+
+		manualDone := make(chan error, 1)
+		go func() { manualDone <- r.RefreshManual(context.Background()) }()
+		select {
+		case <-host.doStarted:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for RefreshManual")
+		}
+
+		// 在只读 RefreshManual 在途期间发起 RefreshOneSoon（含重复请求去重）。
+		r.RefreshOneSoon("a")
+		r.RefreshOneSoon("a")
+		releaseOnce.Do(func() { close(host.releaseDo) })
+
+		if err := <-manualDone; err != nil {
+			t.Fatalf("RefreshManual() error = %v", err)
+		}
+		r.wg.Wait()
+		quotaCalls := 0
+		for _, u := range host.requestedURLs() {
+			if u == DefaultConfig().QuotaEndpoint {
+				quotaCalls++
+			}
+		}
+		if quotaCalls != 2 {
+			t.Fatalf("quota calls = %d, want 2 (RefreshManual + deduplicated RefreshOneSoon)", quotaCalls)
+		}
+	})
+}
+
+func TestRefreshManualNoOpOnExpiredTokenDoesNotReplayStaleOverlay(t *testing.T) {
+	now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+	host := newProbeFixtureHost()
+	host.auth.JSON = json.RawMessage(fmt.Sprintf(`{"access_token":"old-access","refresh_token":"refresh","account_id":"acct","expired":%q}`, now.Add(-time.Hour).Format(time.RFC3339)))
+	r := newProductionRefreshTestRuntime(t, now, host, false)
+	host.mu.Lock()
+	host.getStarted = make(chan struct{})
+	host.releaseGet = make(chan struct{})
+	host.mu.Unlock()
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(host.releaseGet) }) })
+
+	r.state.UpsertQuota(AccountState{
+		AuthID:        "a",
+		AuthIndex:     "idx",
+		Provider:      "codex",
+		LastSuccessAt: now.Add(-10 * time.Minute),
+	})
+
+	done := make(chan error, 1)
+	go func() { done <- r.RefreshManual(context.Background()) }()
+
+	select {
+	case <-host.getStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for GetAuth")
+	}
+
+	// 并发写入新的 LastError 与 TemporaryExhausted，验证只读无操作不会用旧 overlay 覆盖新状态。
+	r.state.MarkAccountTemporaryExhausted("a", now.Add(2*time.Hour), "concurrent_429", now)
+	releaseOnce.Do(func() { close(host.releaseGet) })
+
+	if err := <-done; err != nil {
+		t.Fatalf("RefreshManual() error = %v", err)
+	}
+	accounts := r.state.Snapshot(now).Accounts
+	if len(accounts) != 1 || accounts[0].LastError != "concurrent_429" || !accounts[0].TemporaryExhausted {
+		t.Fatalf("accounts = %#v, want concurrent LastError and TemporaryExhausted preserved", accounts)
+	}
+}
+
+func TestQuotaRecoverySucceedsWhenRecoverProbeAuthClearsAuthBlockedInSameApply(t *testing.T) {
+	now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+	oldReset := now.Add(2 * time.Hour)
+	newFiveReset := now.Add(5 * time.Hour)
+	weeklyReset := now.Add(6 * 24 * time.Hour)
+	quotaBody := []byte(fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":5,"limit_window_seconds":18000,"reset_at":%q},"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_at":%q}}}`, newFiveReset.Format(time.RFC3339), weeklyReset.Format(time.RFC3339)))
+
+	host := newProbeFixtureHost()
+	host.quota = [][]byte{quotaBody}
+	r := newProductionRefreshTestRuntime(t, now, host, false)
+
+	var recoveredMu sync.Mutex
+	recoveredCalled := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/usage-service/quota-cooldowns":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []cooldownRecord{{
+					AuthFileName: "a.json",
+					AuthIndex:    "idx",
+					Provider:     "codex",
+					Owner:        "cpamp_usage_429",
+					Reason:       "codex_usage_limit_reached",
+					DisabledAt:   now.Add(-30 * time.Minute).UnixMilli(),
+					UpdatedAt:    now.Add(-30 * time.Minute).UnixMilli(),
+				}},
+			})
+		case "/usage-service/quota-cooldowns/recover-verified":
+			recoveredMu.Lock()
+			recoveredCalled = true
+			recoveredMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"recovered": true})
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfgPath := filepath.Join(filepath.Dir(r.runtimeStore.path), "cpamp-recovery.json")
+	cfgBytes, err := json.Marshal(recoveryConfig{URL: srv.URL, Key: "test-key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.bindings.MarkAuthBlocked("a"); err != nil {
+		t.Fatal(err)
+	}
+	r.state.UpsertQuota(AccountState{
+		AuthID:             "a",
+		AuthIndex:          "idx",
+		Provider:           "codex",
+		LastSuccessAt:      now.Add(-10 * time.Minute),
+		QuotaReadStartedAt: now.Add(-10 * time.Minute),
+		QuotaObservedAt:    now.Add(-10 * time.Minute),
+		TemporaryExhausted: true,
+		TemporaryResetAt:   oldReset,
+		QuotaFailureAt:     now.Add(-time.Minute),
+		FailureFiveResetAt: oldReset,
+		Quota: ParsedQuota{
+			FiveHour:   &QuotaWindow{Kind: WindowFiveHour, ResetAt: oldReset},
+			LongWindow: &QuotaWindow{Kind: WindowWeekly, ResetAt: weeklyReset},
+		},
+	})
+
+	if err := r.RefreshOnce(); err != nil {
+		t.Fatalf("RefreshOnce() error = %v", err)
+	}
+	b, ok := r.bindings.Lookup("a")
+	if !ok || b.AuthBlocked {
+		t.Fatalf("binding after RefreshOnce = %#v (ok=%v), want AuthBlocked cleared", b, ok)
+	}
+
+	r.recoverQuotaSoon()
+	r.wg.Wait()
+
+	recoveredMu.Lock()
+	called := recoveredCalled
+	recoveredMu.Unlock()
+	if !called {
+		t.Fatal("expected recoverQuotaSoon to submit and confirm recovery after AuthBlocked cleared")
+	}
+	persisted, err := r.runtimeStore.PersistentSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(persisted.QuotaRecoveries) != 0 {
+		t.Fatalf("QuotaRecoveries after recovery = %#v, want empty", persisted.QuotaRecoveries)
+	}
 }

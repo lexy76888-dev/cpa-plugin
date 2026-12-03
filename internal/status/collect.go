@@ -243,12 +243,28 @@ func (e *engine) cooling(ctx context.Context) section[[]rawCooldown] {
 	return section[[]rawCooldown]{ObservedAtMS: e.now().UnixMilli(), Data: *reply.Items}
 }
 
-func (e *engine) collect() *snapshot {
+func (e *engine) collect(runUpstreamRefresh bool) (*snapshot, error) {
 	ctx, cancel := context.WithCancel(e.lifecycle)
 	defer cancel()
 	work, stop := context.WithCancel(ctx)
 	defer stop()
 	result := &snapshot{SchemaVersion: 2, ClientScope: e.opaque("client", e.clientHash), StartedAtMS: e.now().UnixMilli(), RefreshAfterSeconds: 60}
+	var refreshErr error
+	var refreshDone chan struct{}
+	if runUpstreamRefresh && e.refreshQuota != nil {
+		// 并发执行限时只读上游刷新与独立 CPAMP 查询，并在读取 storedQuota 前无条件汇合。
+		wait := e.manualRefreshWait
+		if wait <= 0 {
+			wait = defaultManualRefreshWait
+		}
+		refreshDone = make(chan struct{})
+		refreshCtx, cancelRefresh := context.WithTimeout(ctx, wait)
+		go func() {
+			defer close(refreshDone)
+			defer cancelRefresh()
+			refreshErr = e.refreshQuota(refreshCtx)
+		}()
+	}
 	var files []rawAccount
 	var code string
 	var cool section[[]rawCooldown]
@@ -261,6 +277,9 @@ func (e *engine) collect() *snapshot {
 	result.Accounts = section[[]account]{ObservedAtMS: e.now().UnixMilli(), Stale: code != "", Error: code, Data: []account{}}
 	if code != "" {
 		result.Accounts.ObservedAtMS = 0
+	}
+	if refreshDone != nil {
+		<-refreshDone
 	}
 	var stored map[string]StoredQuota
 	if code == "" && e.storedQuota != nil {
@@ -385,7 +404,7 @@ func (e *engine) collect() *snapshot {
 		}
 	}
 	result.GeneratedAtMS = e.now().UnixMilli()
-	return result
+	return result, refreshErr
 }
 
 func nonnegative(value float64) bool {

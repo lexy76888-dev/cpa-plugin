@@ -59,7 +59,7 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		if err := configure(request); err != nil {
 			return nil, err
 		}
-		statusService.Reconfigure(globalState.storedQuota)
+		statusService.Reconfigure(globalState.storedQuota, refreshSnapshotQuota)
 		startGlobalRefresher()
 		return okEnvelope(PluginRegistration())
 	case "plugin.quiesce", "plugin.shutdown":
@@ -288,6 +288,10 @@ func handleUsageHandle(raw []byte) ([]byte, error) {
 
 // 快照端口只复制展示额度；页面读取不唤醒调度器，不触碰凭据或上游。
 func (s *PluginState) storedQuota() map[string]status.StoredQuota {
+	return s.storedQuotaAt(time.Now())
+}
+
+func (s *PluginState) storedQuotaAt(now time.Time) map[string]status.StoredQuota {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rows := make(map[string]status.StoredQuota, len(s.accounts))
@@ -299,8 +303,10 @@ func (s *PluginState) storedQuota() map[string]status.StoredQuota {
 		if observed.IsZero() || observed.After(a.LastSuccessAt) {
 			observed = a.LastSuccessAt
 		}
+		// 已过期的临时阻断不应继续在快照展示中标记为 blocked。
+		tempBlocked := a.TemporaryExhausted && (a.TemporaryResetAt.IsZero() || a.TemporaryResetAt.After(now))
 		v := status.StoredQuota{AuthID: a.AuthID, Workspace: a.ChatGPTAccountID, SubjectHash: a.CredentialFingerprint.SubjectHash, Member: a.Email, Plan: a.Quota.PlanType, ObservedAtMS: observed.UnixMilli(),
-			Stale: time.Since(observed) > s.cfg.StaleAfter || a.Refresh.AuthFailure || a.LastError != "", Blocked: a.TemporaryExhausted || a.Quota.UsageLimitReached}
+			Stale: now.Sub(observed) > s.cfg.StaleAfter || a.Refresh.AuthFailure || a.LastError != "", Blocked: tempBlocked || a.Quota.UsageLimitReached}
 		for _, w := range []*QuotaWindow{a.Quota.FiveHour, a.Quota.LongWindow} {
 			if w == nil || w.UsedPercent == nil || w.ResetAt.IsZero() {
 				continue
@@ -327,6 +333,19 @@ func (s *PluginState) storedQuota() map[string]status.StoredQuota {
 		rows[a.AuthIndex] = v
 	}
 	return rows
+}
+
+func refreshSnapshotQuota(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	refresherMu.Lock()
+	refresher := globalRefresher
+	refresherMu.Unlock()
+	if refresher == nil {
+		return nil
+	}
+	return refresher.RefreshManual(ctx)
 }
 
 func handleManagementHandle(raw []byte) ([]byte, error) {
