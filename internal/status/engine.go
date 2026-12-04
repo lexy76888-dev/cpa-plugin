@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"sync"
@@ -13,6 +14,11 @@ import (
 
 const pluginID = "cpa-quota"
 const resourcePath = "/v0/resource/plugins/cpa-quota/snapshot"
+
+const (
+	defaultManualRefreshMinGap = 30 * time.Second
+	defaultManualRefreshWait   = 8 * time.Second
+)
 
 type managementRequest struct {
 	Method, Path string
@@ -26,12 +32,18 @@ type managementResponse struct {
 	Body       []byte
 }
 type flight struct {
-	done  chan struct{}
-	value *snapshot
+	done      chan struct{}
+	value     *snapshot
+	refreshed bool
 }
 type engine struct {
 	client                        *managerClient
 	storedQuota                   func() map[string]StoredQuota
+	refreshQuota                  func(context.Context) error
+	manualRefreshMinGap           time.Duration
+	manualRefreshWait             time.Duration
+	lastManualRefreshAt           time.Time
+	lastManualSnapshot            *snapshot
 	clientHash                    string
 	token                         [32]byte
 	now                           func() time.Time
@@ -137,55 +149,117 @@ func (e *engine) handle(req managementRequest) managementResponse {
 	return response(200, map[string]any{"served_at_ms": now, "snapshot": out})
 }
 
+func (e *engine) canRunManualRefreshLocked(nowTime time.Time) bool {
+	if e.refreshQuota == nil {
+		return false
+	}
+	gap := e.manualRefreshMinGap
+	if gap <= 0 {
+		gap = defaultManualRefreshMinGap
+	}
+	return e.lastManualRefreshAt.IsZero() || nowTime.Sub(e.lastManualRefreshAt) >= gap || nowTime.Before(e.lastManualRefreshAt)
+}
+
 func (e *engine) get(force bool) *snapshot {
-	e.mu.Lock()
-	if e.lifecycle.Err() != nil {
-		e.mu.Unlock()
-		return &snapshot{SchemaVersion: 2, ClientScope: e.opaque("client", e.clientHash), GeneratedAtMS: e.now().UnixMilli(), Accounts: section[[]account]{Stale: true, Error: "configuration_changed"}}
-	}
-	if e.running != nil {
-		running := e.running
-		e.mu.Unlock()
-		<-running.done
-		return running.value
-	}
-	now := e.now().UnixMilli()
-	if e.last != nil {
-		age := now - e.last.GeneratedAtMS
-		freshAge := now - e.last.StartedAtMS
-		expired := false
-		for _, a := range e.last.Accounts.Data {
-			if a.Quota.Data != nil {
-				for _, w := range a.Quota.Data.Windows {
-					if w.ResetAtMS <= now {
-						expired = true
+	retried := false
+	for {
+		e.mu.Lock()
+		if e.lifecycle.Err() != nil {
+			e.mu.Unlock()
+			return &snapshot{SchemaVersion: 2, ClientScope: e.opaque("client", e.clientHash), GeneratedAtMS: e.now().UnixMilli(), Accounts: section[[]account]{Stale: true, Error: "configuration_changed"}}
+		}
+		if e.running != nil {
+			running := e.running
+			prevManualAt := e.lastManualRefreshAt
+			e.mu.Unlock()
+			<-running.done
+			// 等待的在途请求已含手动刷新或本轮已重试过一次时直接复用，避免无界循环。
+			if !force || running.refreshed || retried {
+				return running.value
+			}
+			e.mu.Lock()
+			// 引擎已关闭或重载时不再补跑，直接返回已完成的在途结果。
+			if e.lifecycle.Err() != nil {
+				e.mu.Unlock()
+				return running.value
+			}
+			// 其他同时被唤醒的等待者已抢先启动带上游刷新的采集时，汇入该在途采集。
+			if e.running != nil && e.running.refreshed {
+				e.mu.Unlock()
+				retried = true
+				continue
+			}
+			// 其他等待者抢先发起的手动刷新已完成时，直接复用该轮最新手动刷新快照。
+			if !e.lastManualRefreshAt.Equal(prevManualAt) && e.lastManualSnapshot != nil {
+				latest := e.lastManualSnapshot
+				e.mu.Unlock()
+				return latest
+			}
+			// 原本就处于节流窗口内或未配置刷新回调时直接复用，避免重复拉取 CPAMP。
+			if !e.canRunManualRefreshLocked(e.now()) {
+				e.mu.Unlock()
+				return running.value
+			}
+			e.mu.Unlock()
+			retried = true
+			continue
+		}
+		nowTime := e.now()
+		now := nowTime.UnixMilli()
+		if e.last != nil {
+			age := now - e.last.GeneratedAtMS
+			freshAge := now - e.last.StartedAtMS
+			expired := false
+			for _, a := range e.last.Accounts.Data {
+				if a.Quota.Data != nil {
+					for _, w := range a.Quota.Data.Windows {
+						if w.ResetAtMS <= now {
+							expired = true
+						}
 					}
 				}
 			}
-		}
-		if age >= 0 && !force && ((e.last.Complete && !expired && freshAge >= 0 && freshAge < 60000) || age < 5000) {
-			value := e.last
-			e.mu.Unlock()
-			return value
-		}
-	}
-	running := &flight{done: make(chan struct{})}
-	e.running = running
-	e.mu.Unlock()
-	value := func() (result *snapshot) {
-		// 即使内部异常也收尾在途请求，避免后续读取永久等待。
-		defer func() {
-			if recover() != nil {
-				result = &snapshot{SchemaVersion: 2, ClientScope: e.opaque("client", e.clientHash), GeneratedAtMS: e.now().UnixMilli(), RefreshAfterSeconds: 60, Accounts: section[[]account]{Stale: true, Error: "collection_failed"}, Cooldowns: section[[]cooldown]{Stale: true, Error: "collection_failed"}, Recent: section[*recent]{Stale: true, Error: "collection_failed"}, Prices: section[map[string]map[string]any]{Stale: true, Error: "collection_failed"}}
+			if age >= 0 && !force && ((e.last.Complete && !expired && freshAge >= 0 && freshAge < 60000) || age < 5000) {
+				value := e.last
+				e.mu.Unlock()
+				return value
 			}
+		}
+		runUpstreamRefresh := false
+		var prevRefreshAt time.Time
+		// 节流窗口内不返回 429，而是降级为普通重读快照（HTTP 200）。
+		if force && e.canRunManualRefreshLocked(nowTime) {
+			prevRefreshAt = e.lastManualRefreshAt
+			e.lastManualRefreshAt = nowTime
+			runUpstreamRefresh = true
+		}
+		running := &flight{done: make(chan struct{}), refreshed: runUpstreamRefresh}
+		e.running = running
+		e.mu.Unlock()
+		value, refreshErr := func() (result *snapshot, refreshErr error) {
+			// 即使内部异常也收尾在途请求，避免后续读取永久等待。
+			defer func() {
+				if recover() != nil {
+					result = &snapshot{SchemaVersion: 2, ClientScope: e.opaque("client", e.clientHash), GeneratedAtMS: e.now().UnixMilli(), RefreshAfterSeconds: 60, Accounts: section[[]account]{Stale: true, Error: "collection_failed"}, Cooldowns: section[[]cooldown]{Stale: true, Error: "collection_failed"}, Recent: section[*recent]{Stale: true, Error: "collection_failed"}, Prices: section[map[string]map[string]any]{Stale: true, Error: "collection_failed"}}
+				}
+			}()
+			return e.collect(runUpstreamRefresh)
 		}()
-		return e.collect()
-	}()
-	e.mu.Lock()
-	e.last = value
-	running.value = value
-	e.running = nil
-	close(running.done)
-	e.mu.Unlock()
-	return value
+		e.mu.Lock()
+		// 非超时/取消错误（如调度器未就绪）未真正完成上游刷新，回滚时间戳以允许立即重试。
+		if runUpstreamRefresh && refreshErr != nil && !errors.Is(refreshErr, context.DeadlineExceeded) && !errors.Is(refreshErr, context.Canceled) {
+			if e.lastManualRefreshAt.Equal(nowTime) {
+				e.lastManualRefreshAt = prevRefreshAt
+			}
+		}
+		e.last = value
+		if runUpstreamRefresh {
+			e.lastManualSnapshot = value
+		}
+		running.value = value
+		e.running = nil
+		close(running.done)
+		e.mu.Unlock()
+		return value
+	}
 }

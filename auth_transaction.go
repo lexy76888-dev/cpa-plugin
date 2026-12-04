@@ -60,21 +60,39 @@ func (t *LegacyRefreshTxn) RunHeld(ctx context.Context, intent Intent, held *Hel
 		b, ok := t.refresher.bindings.Lookup(intent.AuthID)
 		return ok && ValidateWriteback(BindingVersion{Instance: b.Instance, Admission: b.Admission, Tier: TierGeneration(b.Generation), Login: b.Login, Fingerprint: b.Fingerprint}, WritebackVersion{Token: intent.Token, Login: intent.Login, Fingerprint: intent.Fingerprint})
 	}
-	r := QuotaRefresher{host: heldHostClient{HostClient: t.refresher.host, ctx: ctx, lease: held, journal: &j, permit: permit}, state: overlay, now: t.refresher.now, runtimeStore: t.refresher.runtimeStore, bindings: t.refresher.bindings, credentials: t.refresher.credentials, lifecycleOwner: t.refresher}
-	r.txnIntent, r.txnContext, r.txnLease, r.txnPermit = &intent, ctx, held, permit
-	r.refreshAuthVersionedHeld(auth, version)
+	runCtx := ctx
+	if payload.CancelCtx != nil {
+		var cancelRun context.CancelFunc
+		runCtx, cancelRun = context.WithCancel(ctx)
+		defer cancelRun()
+		stopCancel := context.AfterFunc(payload.CancelCtx, cancelRun)
+		defer stopCancel()
+	}
+	r := QuotaRefresher{host: heldHostClient{HostClient: t.refresher.host, ctx: runCtx, lease: held, journal: &j, permit: permit}, state: overlay, now: t.refresher.now, runtimeStore: t.refresher.runtimeStore, bindings: t.refresher.bindings, credentials: t.refresher.credentials, lifecycleOwner: t.refresher}
+	r.txnIntent, r.txnContext, r.txnLease, r.txnPermit = &intent, runCtx, held, permit
+	if err := r.refreshAuthVersionedHeld(auth, version, payload.ReadOnlySnapshot); err != nil {
+		if errors.Is(err, errLegacyRefreshNoOp) {
+			return result
+		}
+		result.Err = err
+		return result
+	}
+	if err := runCtx.Err(); err != nil {
+		result.Err = err
+		result.Journal = nil
+		return result
+	}
 	effects := overlay.legacyEffectJournal(auth.ID, baselineLogs)
 	effects.HostLogs = j.HostLogs
 	result.Journal = &effects
-	if err := ctx.Err(); err != nil {
-		result.Err = err
-	}
 	return result
 }
 
 type LegacyRefreshPayload struct {
 	Auth             pluginapi.HostAuthFileEntry
 	AdmissionVersion uint64
+	ReadOnlySnapshot bool
+	CancelCtx        context.Context
 }
 
 type heldHostClient struct {

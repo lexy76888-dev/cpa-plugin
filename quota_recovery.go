@@ -139,6 +139,18 @@ func recoveryHTTP(ctx context.Context, cfg recoveryConfig, path string, body any
 	return nil
 }
 
+func sameRecoveryBinding(a, b RuntimeBinding) bool {
+	return a.AuthID == b.AuthID &&
+		a.AuthIndex == b.AuthIndex &&
+		a.AuthName == b.AuthName &&
+		a.Instance == b.Instance &&
+		a.Admission == b.Admission &&
+		a.Generation == b.Generation &&
+		a.Login == b.Login &&
+		a.Token == b.Token &&
+		a.Fingerprint == b.Fingerprint
+}
+
 func (r *QuotaRefresher) queueQuotaRecovery(o quotaObservation) error {
 
 	if r.runtimeStore == nil {
@@ -158,7 +170,7 @@ func (r *QuotaRefresher) queueQuotaRecovery(o quotaObservation) error {
 			return nil
 		}
 		next := quotaRecovery{Observation: o, NextAt: r.now()}
-		if ok && old.Observation.Binding == o.Binding {
+		if ok && sameRecoveryBinding(old.Observation.Binding, o.Binding) {
 			next.Attempts = old.Attempts
 			if old.NextAt.After(next.NextAt) {
 				next.NextAt = old.NextAt
@@ -240,7 +252,7 @@ func (r *QuotaRefresher) recoverQuotaSoon() {
 				return
 			}
 			b, ok := r.bindings.Lookup(id)
-			if !ok || b != job.Observation.Binding || !r.state.IsAuthAdmitted(id) {
+			if !ok || !sameRecoveryBinding(b, job.Observation.Binding) || !r.state.IsAuthAdmitted(id) {
 				r.finishQuotaRecovery(id, job, true, nil)
 				continue
 			}
@@ -340,14 +352,14 @@ func (r *QuotaRefresher) runQuotaRecovery(ctx context.Context, intent Intent, he
 		return result
 	}
 	credentials, e := ExtractCodexCredentials(authJSON)
-	if e != nil || credentials.ChatGPTAccountID == "" || NewCredentialFingerprint(credentials.ChatGPTAccountID, credentials.RefreshToken, b.AuthIndex) != b.Fingerprint {
+	if e != nil || credentials.ChatGPTAccountID == "" || !r.credentialFingerprintMatchesBinding(b, NewCredentialFingerprint(credentials.ChatGPTAccountID, credentials.RefreshToken, b.AuthIndex)) {
 		result.Err = errors.New("recovery_identity_changed")
 		return result
 	}
 	o := job.Observation
 	if r.now().Sub(o.ObservedAt) > time.Minute || job.Attempts > 0 {
 		o.StartedAt = r.now()
-		o.Quota, err = r.typedFetchQuota(ctx, held, credentials)
+		o.Quota, err = r.typedFetchQuotaWithGate(ctx, held, credentials, false)
 		o.ObservedAt = r.now()
 		o.Source = "probe"
 		o.Verified = true
@@ -375,7 +387,7 @@ func (r *QuotaRefresher) runQuotaRecovery(ctx context.Context, intent Intent, he
 	}
 	err = held.DoHTTP(ctx, func(context.Context) error {
 		current, ok := r.bindings.Lookup(b.AuthID)
-		if !ok || current != b || !r.normalBackgroundAllowed() || !r.state.IsAuthAdmitted(b.AuthID) {
+		if !ok || !sameRecoveryBinding(current, b) || !r.normalBackgroundAllowed() || !r.state.IsAuthAdmitted(b.AuthID) {
 			return ErrStaleExecutionToken
 		}
 		r.state.mu.RLock()

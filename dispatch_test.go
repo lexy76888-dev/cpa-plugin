@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -305,4 +307,169 @@ func verboseSchedulerLogConfig() Config {
 	cfg := DefaultConfig()
 	cfg.LogSchedulerDecisions = true
 	return cfg
+}
+
+func TestStoredQuotaAtExpiredTemporaryExhaustedNotBlocked(t *testing.T) {
+	now := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+	store := NewPluginState(DefaultConfig())
+	store.ReplaceCPAAdmission(CPAAdmissionState{Observed: true, Priority: 1, AuthIDs: map[string]struct{}{"a": {}}})
+
+	store.UpsertQuota(AccountState{
+		AuthID:             "a",
+		AuthIndex:          "idx-a",
+		Provider:           "codex",
+		LastSuccessAt:      now.Add(-time.Minute),
+		QuotaObservedAt:    now.Add(-time.Minute),
+		TemporaryExhausted: true,
+		TemporaryResetAt:   now.Add(-time.Second),
+	})
+	rows := store.storedQuotaAt(now)
+	if row, ok := rows["idx-a"]; !ok || row.Blocked {
+		t.Fatalf("expired TemporaryResetAt row = %#v (ok=%v), want Blocked=false", row, ok)
+	}
+
+	store.UpsertQuota(AccountState{
+		AuthID:             "a",
+		AuthIndex:          "idx-a",
+		Provider:           "codex",
+		LastSuccessAt:      now.Add(-time.Minute),
+		QuotaObservedAt:    now.Add(-time.Minute),
+		TemporaryExhausted: true,
+		TemporaryResetAt:   now.Add(time.Minute),
+	})
+	rows = store.storedQuotaAt(now)
+	if row, ok := rows["idx-a"]; !ok || !row.Blocked {
+		t.Fatalf("future TemporaryResetAt row = %#v (ok=%v), want Blocked=true", row, ok)
+	}
+
+	store.UpsertQuota(AccountState{
+		AuthID:             "a",
+		AuthIndex:          "idx-a",
+		Provider:           "codex",
+		LastSuccessAt:      now.Add(-time.Minute),
+		QuotaObservedAt:    now.Add(-time.Minute),
+		TemporaryExhausted: true,
+	})
+	rows = store.storedQuotaAt(now)
+	if row, ok := rows["idx-a"]; !ok || !row.Blocked {
+		t.Fatalf("zero TemporaryResetAt row = %#v (ok=%v), want Blocked=true", row, ok)
+	}
+}
+
+func TestRefreshSnapshotQuota(t *testing.T) {
+	t.Run("never calls WakeForActivity and returns ErrCapabilityB when unconfirmed", func(t *testing.T) {
+		var callsMu sync.Mutex
+		syncCalls := 0
+		controller := NewRosterController(RosterControllerOptions{
+			Host: HostAuthListerFunc(func(context.Context) ([]RosterEntry, error) {
+				callsMu.Lock()
+				syncCalls++
+				callsMu.Unlock()
+				return nil, nil
+			}),
+		})
+		store := NewPluginState(DefaultConfig())
+		refresher := NewQuotaRefresher(&fakeHostClient{}, store, time.Now)
+		refresher.ObserveRosterLifecycle(ActiveRoster{Capability: CapabilityB})
+
+		refresherMu.Lock()
+		prevState := globalState
+		prevRefresher := globalRefresher
+		prevController := globalRosterController
+		globalState = store
+		globalRefresher = refresher
+		globalRosterController = controller
+		refresherMu.Unlock()
+		t.Cleanup(func() {
+			refresher.Stop()
+			refresherMu.Lock()
+			globalState = prevState
+			globalRefresher = prevRefresher
+			globalRosterController = prevController
+			refresherMu.Unlock()
+		})
+
+		err := refreshSnapshotQuota(context.Background())
+		if !errors.Is(err, ErrCapabilityB) {
+			t.Fatalf("refreshSnapshotQuota() error = %v, want ErrCapabilityB", err)
+		}
+		callsMu.Lock()
+		gotCalls := syncCalls
+		callsMu.Unlock()
+		if gotCalls != 0 {
+			t.Fatalf("ListHostAuths calls = %d, want 0 (snapshot refresh must never call WakeForActivity)", gotCalls)
+		}
+	})
+
+	t.Run("delegates to RefreshManual without calling WakeForActivity when confirmed", func(t *testing.T) {
+		var mu sync.Mutex
+		currentNow := time.Date(2026, 8, 1, 15, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return currentNow
+		}
+		priority := 9
+		var callsMu sync.Mutex
+		syncCalls := 0
+		controller := NewRosterController(RosterControllerOptions{
+			Now: nowFn,
+			Host: HostAuthListerFunc(func(context.Context) ([]RosterEntry, error) {
+				callsMu.Lock()
+				syncCalls++
+				callsMu.Unlock()
+				return nil, nil
+			}),
+		})
+		active, err := controller.OnSyncResult(context.Background(), []RosterEntry{{ID: "a", AuthIndex: "idx-a", Provider: "codex", Priority: &priority}}, nil)
+		if err != nil {
+			t.Fatalf("OnSyncResult error = %v", err)
+		}
+
+		store := NewPluginState(DefaultConfig())
+		store.ReplaceCPAAdmission(CPAAdmissionState{Observed: true, Priority: priority, AuthIDs: map[string]struct{}{"a": {}}})
+		host := &fakeHostClient{
+			authList: []pluginapi.HostAuthFileEntry{{ID: "a", AuthIndex: "idx-a", Provider: "codex", Priority: priority}},
+			authJSON: map[string]json.RawMessage{
+				"idx-a": json.RawMessage(`{"access_token":"access-a","account_id":"acct-a"}`),
+			},
+			httpBody: []byte(`{"rate_limit":{"primary_window":{"used_percent":5,"limit_window_seconds":18000,"reset_after_seconds":3600},"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_after_seconds":86400}}}`),
+		}
+		refresher := NewQuotaRefresher(host, store, nowFn)
+		refresher.ObserveRosterLifecycle(active)
+
+		refresherMu.Lock()
+		prevState := globalState
+		prevRefresher := globalRefresher
+		prevController := globalRosterController
+		globalState = store
+		globalRefresher = refresher
+		globalRosterController = controller
+		refresherMu.Unlock()
+		t.Cleanup(func() {
+			refresher.Stop()
+			refresherMu.Lock()
+			globalState = prevState
+			globalRefresher = prevRefresher
+			globalRosterController = prevController
+			refresherMu.Unlock()
+		})
+
+		mu.Lock()
+		currentNow = currentNow.Add(rosterActiveTTL + time.Second)
+		mu.Unlock()
+
+		if err := refreshSnapshotQuota(context.Background()); err != nil {
+			t.Fatalf("refreshSnapshotQuota() error = %v", err)
+		}
+		callsMu.Lock()
+		gotCalls := syncCalls
+		callsMu.Unlock()
+		if gotCalls != 0 {
+			t.Fatalf("ListHostAuths calls = %d, want 0", gotCalls)
+		}
+		if host.httpCallCount() == 0 {
+			t.Fatal("expected RefreshManual to fetch quota")
+		}
+	})
 }
