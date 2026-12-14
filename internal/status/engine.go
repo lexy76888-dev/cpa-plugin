@@ -45,6 +45,7 @@ type engine struct {
 	lastManualRefreshAt           time.Time
 	lastManualSnapshot            *snapshot
 	clientHash                    string
+	routeSinceMS                  int64
 	token                         [32]byte
 	now                           func() time.Time
 	mu                            sync.Mutex
@@ -65,6 +66,8 @@ func newEngine(c config, key string, token []byte) *engine {
 	e := &engine{client: newClient(c.ManagerURL, key), clientHash: c.ClientKeySHA256, token: sha256.Sum256(token), now: time.Now, modelsCache: map[string]modelCache{}, syncQuota: c.SyncQuotaSnapshots,
 		references: map[string]estimateReference{}, referencePath: c.EstimateStateFile}
 	e.referenceScope = e.opaque("estimate-scope", c.ManagerURL, key, c.ClientKeySHA256)
+	// 插件重载后，之前的历史用量不能证明新配置可用。
+	e.routeSinceMS = e.now().UnixMilli()
 	e.lifecycle, e.stop = context.WithCancel(context.Background())
 	e.loadReferences()
 	return e

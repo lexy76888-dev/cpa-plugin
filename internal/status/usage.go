@@ -3,6 +3,7 @@ package status
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 )
 
@@ -15,25 +16,29 @@ func (e *engine) recent(ctx context.Context) section[*recent] {
 	var reply struct {
 		Events *struct {
 			Items *[]struct {
-				ID          string   `json:"request_id"`
-				Hash        string   `json:"api_key_hash"`
-				At          int64    `json:"timestamp_ms"`
-				Model       string   `json:"model"`
-				Thread      string   `json:"session_id"`
-				Input       *int64   `json:"input_tokens"`
-				Output      *int64   `json:"output_tokens"`
-				Cached      *int64   `json:"cached_tokens"`
-				CacheRead   int64    `json:"cache_read_tokens"`
-				Creation    int64    `json:"cache_creation_tokens"`
-				ServiceTier string   `json:"service_tier"`
-				Effort      string   `json:"reasoning_effort"`
-				Failure     string   `json:"fail_summary"`
-				ErrorCode   string   `json:"header_error_code"`
-				Reasoning   *int64   `json:"reasoning_tokens"`
-				Failed      *bool    `json:"failed"`
-				Status      *int     `json:"fail_status_code"`
-				Duration    *float64 `json:"latency_ms"`
-				TTFT        *float64 `json:"ttft_ms"`
+				ID          string          `json:"request_id"`
+				Provider    json.RawMessage `json:"provider"`
+				AuthType    json.RawMessage `json:"auth_type"`
+				AuthIndex   json.RawMessage `json:"auth_index"`
+				HTTPStatus  json.RawMessage `json:"status_code"`
+				Hash        string          `json:"api_key_hash"`
+				At          int64           `json:"timestamp_ms"`
+				Model       string          `json:"model"`
+				Thread      string          `json:"session_id"`
+				Input       *int64          `json:"input_tokens"`
+				Output      *int64          `json:"output_tokens"`
+				Cached      *int64          `json:"cached_tokens"`
+				CacheRead   int64           `json:"cache_read_tokens"`
+				Creation    int64           `json:"cache_creation_tokens"`
+				ServiceTier string          `json:"service_tier"`
+				Effort      string          `json:"reasoning_effort"`
+				Failure     string          `json:"fail_summary"`
+				ErrorCode   string          `json:"header_error_code"`
+				Reasoning   *int64          `json:"reasoning_tokens"`
+				Failed      *bool           `json:"failed"`
+				Status      *int            `json:"fail_status_code"`
+				Duration    *float64        `json:"latency_ms"`
+				TTFT        *float64        `json:"ttft_ms"`
 			} `json:"items"`
 			More *bool `json:"has_more"`
 		} `json:"events"`
@@ -54,6 +59,11 @@ func (e *engine) recent(ctx context.Context) section[*recent] {
 		return result
 	}
 	data := &recent{FromMS: from, ThroughMS: now, Truncated: *reply.Events.More, Rows: []recentRequest{}}
+	// CPAMP 的原始事件覆盖度只描述用量页，不代表已列出所有可选凭据。
+	data.Routing = &routeWindow{
+		Version: 1, Coverage: "observed", SinceMS: e.routeSinceMS,
+		Revision: e.opaque("route-generation", e.clientHash, strconv.FormatInt(e.routeSinceMS, 10)),
+	}
 	for _, r := range *reply.Events.Items {
 		if r.Hash != e.clientHash {
 			result.Error = "usage_scope_mismatch"
@@ -86,6 +96,12 @@ func (e *engine) recent(ctx context.Context) section[*recent] {
 		if row.Failed {
 			row.FailureReason = failureCategory(r.Failure, r.ErrorCode, r.Status)
 		}
+		if strings.EqualFold(optionalField[string](r.Provider), "codex") {
+			row.Route = e.routeAttempt(optionalField[string](r.AuthType), optionalField[string](r.AuthIndex), optionalField[int](r.HTTPStatus))
+			if row.Failed {
+				row.Route.Reason = routeFailure(r.Failure, r.ErrorCode, row.FailureReason, row.Route.Kind)
+			}
+		}
 		if uuidPattern.MatchString(r.Thread) {
 			row.ThreadID = r.Thread
 		}
@@ -98,6 +114,62 @@ func (e *engine) recent(ctx context.Context) section[*recent] {
 	result.ObservedAtMS = now
 	result.Stale = false
 	return result
+}
+
+// 可选路由信息类型异常时降为未知，原用量仍然有效。
+func optionalField[T string | int](raw json.RawMessage) T {
+	var value T
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &value)
+	}
+	return value
+}
+
+func (e *engine) routeAttempt(authType, index string, httpStatus int) *routeAttempt {
+	route := &routeAttempt{Kind: "unknown"}
+	switch strings.ToLower(strings.TrimSpace(authType)) {
+	case "apikey", "api_key", "api-key":
+		route.Kind = "api_key"
+	case "oauth":
+		route.Kind = "subscription"
+	}
+	if route.Kind != "unknown" && strings.TrimSpace(index) != "" {
+		route.Line = e.opaque("route", e.clientHash, route.Kind, index)[:16]
+	}
+	// fail_status_code 是业务终态。缺失外层 HTTP 时不能用它补齐。
+	if httpStatus >= 100 && httpStatus <= 599 {
+		route.HTTPStatus = &httpStatus
+	}
+	return route
+}
+
+// 只认完整错误码。旧端仍使用 failure_reason，不能从 HTTP 429 推断余额。
+func routeFailure(summary, code, category, kind string) string {
+	markers := strings.FieldsFunc(strings.ToLower(code+" "+summary), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_')
+	})
+	for _, token := range markers {
+		if kind == "api_key" && token == "credit_balance_exhausted" {
+			return "billing_exhausted"
+		}
+	}
+	for _, token := range markers {
+		switch token {
+		case "usage_limit_reached", "usage_limit_exceeded":
+			if kind == "subscription" {
+				return "subscription_exhausted"
+			}
+		case "rate_limit_exceeded", "rate_limited":
+			return "rate_limited"
+		case "authentication_error", "invalid_api_key", "unauthorized":
+			return "authentication_failed"
+		case "permission_denied", "access_denied":
+			return "access_denied"
+		case "no_available_route", "no_available_auth":
+			return "no_available_account"
+		}
+	}
+	return category
 }
 
 func cleanPrice(raw map[string]json.RawMessage, tier bool) (map[string]any, bool) {

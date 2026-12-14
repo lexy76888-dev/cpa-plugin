@@ -47,26 +47,44 @@ type cooldown struct {
 	Reason      string `json:"reason"`
 	RecoverAtMS int64  `json:"recover_at_ms"`
 }
+
+// 保留聚合快照 v2 的请求字段。线路证据单独版本化，未知成员可省略。
+type routeWindow struct {
+	Version  int    `json:"version"`
+	Revision string `json:"revision"`
+	SinceMS  int64  `json:"since_ms"`
+	Coverage string `json:"coverage"`
+}
+
+type routeAttempt struct {
+	Kind       string `json:"kind"`
+	Line       string `json:"line,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	HTTPStatus *int   `json:"http_status,omitempty"`
+}
+
 type recentRequest struct {
-	ID                  string   `json:"id"`
-	AtMS                int64    `json:"at_ms"`
-	Model               string   `json:"model"`
-	ThreadID            string   `json:"thread_id,omitempty"`
-	InputTokens         int64    `json:"input_tokens"`
-	OutputTokens        int64    `json:"output_tokens"`
-	CachedTokens        int64    `json:"cached_tokens"`
-	CacheCreationTokens int64    `json:"cache_creation_tokens"`
-	ServiceTier         string   `json:"service_tier,omitempty"`
-	ReasoningEffort     string   `json:"reasoning_effort,omitempty"`
-	FailureReason       string   `json:"failure_reason,omitempty"`
-	CacheReadTokens     int64    `json:"cache_read_tokens"`
-	ReasoningTokens     int64    `json:"reasoning_tokens"`
-	Failed              bool     `json:"failed"`
-	Status              *int     `json:"failure_status_code,omitempty"`
-	DurationMS          *float64 `json:"duration_ms,omitempty"`
-	TTFTMS              *float64 `json:"ttft_ms,omitempty"`
+	Route               *routeAttempt `json:"route,omitempty"`
+	ID                  string        `json:"id"`
+	AtMS                int64         `json:"at_ms"`
+	Model               string        `json:"model"`
+	ThreadID            string        `json:"thread_id,omitempty"`
+	InputTokens         int64         `json:"input_tokens"`
+	OutputTokens        int64         `json:"output_tokens"`
+	CachedTokens        int64         `json:"cached_tokens"`
+	CacheCreationTokens int64         `json:"cache_creation_tokens"`
+	ServiceTier         string        `json:"service_tier,omitempty"`
+	ReasoningEffort     string        `json:"reasoning_effort,omitempty"`
+	FailureReason       string        `json:"failure_reason,omitempty"`
+	CacheReadTokens     int64         `json:"cache_read_tokens"`
+	ReasoningTokens     int64         `json:"reasoning_tokens"`
+	Failed              bool          `json:"failed"`
+	Status              *int          `json:"failure_status_code,omitempty"`
+	DurationMS          *float64      `json:"duration_ms,omitempty"`
+	TTFTMS              *float64      `json:"ttft_ms,omitempty"`
 }
 type recent struct {
+	Routing   *routeWindow    `json:"routing,omitempty"`
 	FromMS    int64           `json:"from_ms"`
 	ThroughMS int64           `json:"through_ms"`
 	Truncated bool            `json:"truncated"`
